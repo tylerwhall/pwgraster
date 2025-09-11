@@ -27,13 +27,11 @@
 //!        Ok(())
 //!    }).unwrap().is_some() {}
 //!```
-extern crate byteorder;
 #[macro_use]
 extern crate enum_primitive;
-extern crate memchr;
 
 use std::io::{self, Read, Write};
-use byteorder::ReadBytesExt;
+use byteorder::{ReadBytesExt, BigEndian, ByteOrder};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -53,6 +51,14 @@ pub struct Error {
     offset: usize,
     err: ErrorKind,
 }
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "header error at field '{}' (offset {}): {:?}", self.field, self.offset, self.err)
+    }
+}
+
+impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub enum StreamError {
@@ -88,7 +94,7 @@ pub mod types {
     use byteorder::{ByteOrder, BigEndian};
     use enum_primitive::FromPrimitive;
     use memchr::memchr;
-    use ErrorKind;
+    use crate::ErrorKind;
 
     pub trait PWGType<'a>: Sized {
         fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind>;
@@ -409,6 +415,7 @@ pub mod types {
     }
 
     // 4.3.1.13
+    #[allow(dead_code)]
     pub struct VendorData<'a>(&'a [u8]);
 
     impl<'a> PWGType<'a> for VendorData<'a> {
@@ -500,6 +507,7 @@ macro_rules! make_struct {
             $(
                 #[allow(non_snake_case)]
                 #[inline]
+                #[allow(mismatched_lifetime_syntaxes)]
                 pub fn $fname(&self) -> Result<$ftype, Error> {
                     <$ftype as PWGType>::deserialize(&self.checked_buf()[$start..$end + 1])
                         .map_err(|e| {
@@ -670,6 +678,20 @@ impl<'a> PageHeader<'a> {
     }
 }
 
+/// Get fill byte value based on color space for 0x80 optimization
+fn get_fill_byte(color_space: u32) -> u8 {
+    match color_space {
+        1 => 0xFF,   // RGB - white
+        3 => 0xFF,   // Black - white (in B&W printing, white is "empty")
+        6 => 0x00,   // CMYK - black (no ink)
+        18 => 0xFF,  // sGray - white
+        19 => 0xFF,  // sRGB - white
+        20 => 0xFF,  // AdobeRGB - white
+        48..=62 => 0x00,  // Device1-15 - black (no ink)
+        _ => 0x00,   // Default to black
+    }
+}
+
 /// Stream PWG image data from a reader to a writer
 ///
 /// The reader must point to the image data found immediately after the header.
@@ -728,6 +750,599 @@ pub fn unpack_page<R: Read, W: Write>(reader: &mut R,
         }
     }
     Ok(())
+}
+
+/// Stream PWG image data with CUPS 0x80 support
+///
+/// The reader must point to the image data found immediately after the header.
+/// This version supports CUPS 0x80 end-of-line optimization.
+pub fn unpack_page_cups<R: Read, W: Write>(reader: &mut R,
+                                           writer: &mut W,
+                                           chunk_bytes: usize,
+                                           bytes_per_line: usize,
+                                           height: usize,
+                                           color_space: u32)
+                                           -> Result<(), StreamError> {
+    let mut pixel_buf = Vec::with_capacity(chunk_bytes);
+    pixel_buf.resize(chunk_bytes, 0);
+    let mut line_buf = Vec::with_capacity(bytes_per_line);
+    line_buf.resize(bytes_per_line, 0);
+
+    let mut lines_complete = 0;
+    while lines_complete < height {
+        let line_repeat = reader.read_u8()? as usize + 1;
+        let mut line_bytes = 0;
+
+        if (lines_complete + line_repeat) > height {
+            return Err(StreamError::HeightOverflow);
+        }
+
+        while line_bytes < bytes_per_line {
+            let count = reader.read_u8()?;
+            if count == 128 {
+                // CUPS extension: 0x80 means clear to end of line
+                let fill_byte = get_fill_byte(color_space);
+                let remaining = bytes_per_line - line_bytes;
+                for i in 0..remaining {
+                    line_buf[line_bytes + i] = fill_byte;
+                }
+                line_bytes = bytes_per_line;  // Done with this line
+            } else if count < 128 {
+                let repeat_count = count + 1;
+                reader.read_exact(&mut pixel_buf[..])?;
+
+                let repeat_length = pixel_buf.len() * repeat_count as usize;
+                if (bytes_per_line - line_bytes) < repeat_length {
+                    return Err(StreamError::LineOverflow);
+                }
+
+                for _ in 0..repeat_count {
+                    line_buf[line_bytes..line_bytes + pixel_buf.len()]
+                        .clone_from_slice(&pixel_buf[..]);
+                    line_bytes += pixel_buf.len();
+                }
+            } else {
+                let count = 257 - count as usize;
+                let byte_count = count * pixel_buf.len();
+
+                if (bytes_per_line - line_bytes) < byte_count {
+                    return Err(StreamError::LineOverflow);
+                }
+                reader
+                    .read_exact(&mut line_buf[line_bytes..line_bytes + byte_count])?;
+                line_bytes += byte_count;
+            }
+        }
+
+        for _ in 0..line_repeat {
+            writer.write_all(&line_buf[..])?;
+            lines_complete += 1;
+        }
+    }
+    Ok(())
+}
+
+/// Compression statistics
+#[derive(Debug)]
+pub struct CompressionStats {
+    pub original_size: usize,
+    pub compressed_size: usize,
+    pub total_lines: usize,
+    pub repeated_lines: usize,
+    pub unique_lines: usize,
+}
+
+impl CompressionStats {
+    pub fn compression_ratio(&self) -> f32 {
+        if self.original_size == 0 {
+            0.0
+        } else {
+            (self.compressed_size as f32 / self.original_size as f32) * 100.0
+        }
+    }
+    
+    pub fn repeat_ratio(&self) -> f32 {
+        if self.total_lines == 0 {
+            0.0
+        } else {
+            (self.repeated_lines as f32 / self.total_lines as f32) * 100.0
+        }
+    }
+}
+
+/// Template header data from an existing PWG file
+#[derive(Debug, Clone)]
+pub struct HeaderTemplate {
+    pub raw_header: [u8; PWG_HEADER_SIZE],
+}
+
+impl HeaderTemplate {
+    /// Read a header template from an existing PWG file
+    pub fn from_file<P: AsRef<std::path::Path>>(path: P) -> Result<Self, StreamError> {
+        use std::fs::File;
+        use std::io::BufReader;
+        
+        let file = File::open(path).map_err(StreamError::from)?;
+        let mut reader = BufReader::new(file);
+        
+        // Check for sync word
+        let mut sync = [0u8; 4];
+        reader.read_exact(&mut sync).map_err(StreamError::from)?;
+        if &sync != PWG_SYNC_WORD {
+            return Err(StreamError::BadSyncWord);
+        }
+        
+        // Read the header
+        let mut raw_header = [0u8; PWG_HEADER_SIZE];
+        reader.read_exact(&mut raw_header).map_err(StreamError::from)?;
+        
+        Ok(HeaderTemplate { raw_header })
+    }
+}
+
+/// Parameters for encoding a PWG page header
+#[derive(Debug)]
+pub struct EncodeParams {
+    pub width: u32,
+    pub height: u32,
+    pub bits_per_color: u32,
+    pub num_colors: u32,
+    pub color_space: u32,
+    pub hw_res_dpi_x: u32,
+    pub hw_res_dpi_y: u32,
+    pub total_page_count: u32,
+    /// Optional header template to copy settings from
+    pub header_template: Option<HeaderTemplate>,
+}
+
+impl EncodeParams {
+    fn bits_per_pixel(&self) -> Result<u32, StreamError> {
+        let bpp = self.bits_per_color.saturating_mul(self.num_colors);
+        if bpp == 1 || bpp % 8 == 0 { Ok(bpp) } else { Err(StreamError::UnsupportedBpp) }
+    }
+
+    fn bytes_per_line(&self) -> Result<u32, StreamError> {
+        let bpp = self.bits_per_pixel()? as usize;
+        Ok(((self.width as usize * bpp + 7) / 8) as u32)
+    }
+}
+
+fn write_header<W: Write>(writer: &mut W, params: &EncodeParams) -> Result<(), StreamError> {
+    let mut buf = if let Some(ref template) = params.header_template {
+        // Start with the template header
+        template.raw_header.clone()
+    } else {
+        // Start with a blank header
+        [0u8; PWG_HEADER_SIZE]
+    };
+
+    // Always write PwgRaster string to ensure validity
+    {
+        let s = b"PwgRaster\0";
+        buf[0..s.len()].copy_from_slice(s);
+    }
+
+    // If using template, only override image-specific fields
+    // Otherwise, write minimal required fields
+    
+    if params.header_template.is_none() {
+        // Only write these if not using a template
+        // (template already has these values)
+        
+        // HWResolution (feed_res_dpi, cross_feed_res_dpi)
+        BigEndian::write_u32(&mut buf[276..280], params.hw_res_dpi_y);
+        BigEndian::write_u32(&mut buf[280..284], params.hw_res_dpi_x);
+        
+        // NumCopies
+        BigEndian::write_u32(&mut buf[340..344], 1);
+        
+        // ColorOrder (Chunky)
+        BigEndian::write_u32(&mut buf[396..400], ColorOrder::Chunky as u32);
+        
+        // TotalPageCount
+        BigEndian::write_u32(&mut buf[452..456], params.total_page_count);
+    }
+
+    // Always override image-specific fields (even with template)
+    // These must match the actual image data
+    
+    // Width / Height
+    BigEndian::write_u32(&mut buf[372..376], params.width);
+    BigEndian::write_u32(&mut buf[376..380], params.height);
+
+    // BitsPerColor / BitsPerPixel / BytesPerLine
+    BigEndian::write_u32(&mut buf[384..388], params.bits_per_color);
+    BigEndian::write_u32(&mut buf[388..392], params.bits_per_pixel()?);
+    BigEndian::write_u32(&mut buf[392..396], params.bytes_per_line()?);
+
+    // ColorSpace - always override to match actual image
+    BigEndian::write_u32(&mut buf[400..404], params.color_space);
+
+    // NumColors - always override to match actual image
+    BigEndian::write_u32(&mut buf[420..424], params.num_colors);
+
+    // ImageBox (full image) - always override
+    BigEndian::write_u32(&mut buf[464..468], 0);
+    BigEndian::write_u32(&mut buf[468..472], 0);
+    BigEndian::write_u32(&mut buf[472..476], params.width);
+    BigEndian::write_u32(&mut buf[476..480], params.height);
+
+    writer.write_all(&buf[..]).map_err(StreamError::from)
+}
+
+fn pack_line<W: Write>(writer: &mut W, line: &[u8], chunk_bytes: usize) -> Result<(), StreamError> {
+    let num_pixels = line.len() / chunk_bytes;
+
+    let mut i = 0usize;
+    while i < num_pixels {
+        let remaining = num_pixels - i;
+        
+        // Get current pixel
+        let start = i * chunk_bytes;
+        let current_pixel = &line[start..start + chunk_bytes];
+        
+        // Count how many consecutive pixels are the same
+        let mut repeat_count = 1usize;
+        while repeat_count < remaining && repeat_count < 128 {
+            let next_start = (i + repeat_count) * chunk_bytes;
+            let next_pixel = &line[next_start..next_start + chunk_bytes];
+            if current_pixel == next_pixel {
+                repeat_count += 1;
+            } else {
+                break;
+            }
+        }
+        
+        if repeat_count >= 2 {
+            // Use repeat run (count < 128)
+            // count = repeat_count - 1 (0..127 means repeat 1..128 times)
+            let count_byte = (repeat_count - 1) as u8;
+            writer.write_all(&[count_byte]).map_err(StreamError::from)?;
+            writer.write_all(current_pixel).map_err(StreamError::from)?;
+            i += repeat_count;
+        } else {
+            // Use literal run - find how many consecutive different pixels
+            let mut lit_len = 1usize;
+            while lit_len < remaining && lit_len < 129 {
+                let next_start = (i + lit_len) * chunk_bytes;
+                
+                // Stop if we hit a repeat sequence
+                if lit_len + 1 < remaining {
+                    let next_next_start = (i + lit_len + 1) * chunk_bytes;
+                    let next_pixel = &line[next_start..next_start + chunk_bytes];
+                    let next_next_pixel = &line[next_next_start..next_next_start + chunk_bytes];
+                    if next_pixel == next_next_pixel {
+                        break;
+                    }
+                }
+                lit_len += 1;
+            }
+            
+            // Write literal run (count >= 128)
+            // count = 257 - lit_len (2..129 -> 255..128)
+            let count_byte = (257 - lit_len) as u8;
+            writer.write_all(&[count_byte]).map_err(StreamError::from)?;
+            let end = start + lit_len * chunk_bytes;
+            writer.write_all(&line[start..end]).map_err(StreamError::from)?;
+            i += lit_len;
+        }
+    }
+
+    Ok(())
+}
+
+/// Pack line with CUPS 0x80 end-of-line optimization
+fn pack_line_with_eol<W: Write>(writer: &mut W, 
+                                line: &[u8], 
+                                chunk_bytes: usize,
+                                color_space: u32) -> Result<(), StreamError> {
+    let num_pixels = line.len() / chunk_bytes;
+    
+    // Use unified fill byte determination
+    let fill_byte = get_fill_byte(color_space);
+    
+    // Find the last non-fill pixel from the end
+    let mut end_pixel = num_pixels;
+    while end_pixel > 0 {
+        let pixel_start = (end_pixel - 1) * chunk_bytes;
+        let pixel_end = pixel_start + chunk_bytes;
+        let pixel = &line[pixel_start..pixel_end];
+        
+        // Check if all bytes in this pixel match fill_byte
+        if pixel.iter().all(|&b| b == fill_byte) {
+            end_pixel -= 1;
+        } else {
+            break;
+        }
+    }
+    
+    // Dynamic threshold based on bytes per pixel
+    let min_fill_pixels = match chunk_bytes {
+        1 => 5,   // 1-byte pixels (grayscale)
+        3 => 8,   // 3-byte pixels (RGB)
+        4 => 10,  // 4-byte pixels (CMYK)
+        _ => 8,   // Default
+    };
+    
+    // If significant trailing fill pixels exist, use 0x80 optimization
+    let fill_pixels = num_pixels - end_pixel;
+    
+    // Handle three cases for optimal compression
+    if end_pixel == 0 && num_pixels > 0 {
+        // Case 1: Entire line is fill color - most optimal case
+        // Write minimal data: 1 pixel + 0x80
+        writer.write_all(&[0x00]).map_err(StreamError::from)?; // repeat count = 1
+        let fill_data = vec![fill_byte; chunk_bytes];
+        writer.write_all(&fill_data).map_err(StreamError::from)?;
+        writer.write_all(&[0x80]).map_err(StreamError::from)?; // clear to end of line
+    } else if fill_pixels >= min_fill_pixels && end_pixel > 0 {
+        // Case 2: Significant trailing fill pixels
+        // Compress the non-fill portion normally
+        let mut i = 0usize;
+        while i < end_pixel {
+            let remaining = end_pixel - i;
+            
+            // Get current pixel
+            let start = i * chunk_bytes;
+            let current_pixel = &line[start..start + chunk_bytes];
+            
+            // Count how many consecutive pixels are the same
+            let mut repeat_count = 1usize;
+            while repeat_count < remaining && repeat_count < 128 {
+                let next_start = (i + repeat_count) * chunk_bytes;
+                let next_pixel = &line[next_start..next_start + chunk_bytes];
+                if current_pixel == next_pixel {
+                    repeat_count += 1;
+                } else {
+                    break;
+                }
+            }
+            
+            if repeat_count >= 2 {
+                // Use repeat run
+                let count_byte = (repeat_count - 1) as u8;
+                writer.write_all(&[count_byte]).map_err(StreamError::from)?;
+                writer.write_all(current_pixel).map_err(StreamError::from)?;
+                i += repeat_count;
+            } else {
+                // Use literal run
+                let mut lit_len = 1usize;
+                while lit_len < remaining && lit_len < 129 {
+                    let next_start = (i + lit_len) * chunk_bytes;
+                    
+                    if lit_len + 1 < remaining {
+                        let next_next_start = (i + lit_len + 1) * chunk_bytes;
+                        let next_pixel = &line[next_start..next_start + chunk_bytes];
+                        let next_next_pixel = &line[next_next_start..next_next_start + chunk_bytes];
+                        if next_pixel == next_next_pixel {
+                            break;
+                        }
+                    }
+                    lit_len += 1;
+                }
+                
+                let count_byte = (257 - lit_len) as u8;
+                writer.write_all(&[count_byte]).map_err(StreamError::from)?;
+                let end = start + lit_len * chunk_bytes;
+                writer.write_all(&line[start..end]).map_err(StreamError::from)?;
+                i += lit_len;
+            }
+        }
+        
+        // Write 0x80 to clear to end of line
+        writer.write_all(&[0x80]).map_err(StreamError::from)?;
+    } else {
+        // Case 3: No significant trailing fill, use normal compression
+        pack_line(writer, line, chunk_bytes)?;
+    }
+    
+    Ok(())
+}
+
+fn pack_page_from_buf<W: Write>(writer: &mut W,
+                                pixels: &[u8],
+                                chunk_bytes: usize,
+                                bytes_per_line: usize,
+                                height: usize) -> Result<(), StreamError> {
+    if pixels.len() != bytes_per_line * height {
+        return Err(StreamError::IO(io::Error::new(io::ErrorKind::InvalidInput, "pixels buffer size mismatch")));
+    }
+
+    let mut row = 0;
+    while row < height {
+        let start = row * bytes_per_line;
+        let end = start + bytes_per_line;
+        let current_line = &pixels[start..end];
+        
+        // Count how many consecutive rows are the same
+        let mut repeat_count = 1;
+        while repeat_count < 256 && row + repeat_count < height {
+            let next_start = (row + repeat_count) * bytes_per_line;
+            let next_end = next_start + bytes_per_line;
+            if &pixels[next_start..next_end] == current_line {
+                repeat_count += 1;
+            } else {
+                break;
+            }
+        }
+        
+        // Write line repeat count (0-255, means repeat 1-256 times)
+        writer.write_all(&[(repeat_count - 1) as u8]).map_err(StreamError::from)?;
+        
+        // Compress and write the line data (only once)
+        pack_line(writer, current_line, chunk_bytes)?;
+        
+        row += repeat_count;
+    }
+    Ok(())
+}
+
+
+/// Pack page with statistics
+pub fn pack_page_with_stats<W: Write>(writer: &mut W,
+                                      pixels: &[u8],
+                                      chunk_bytes: usize,
+                                      bytes_per_line: usize,
+                                      height: usize) -> Result<CompressionStats, StreamError> {
+    if pixels.len() != bytes_per_line * height {
+        return Err(StreamError::IO(io::Error::new(io::ErrorKind::InvalidInput, "pixels buffer size mismatch")));
+    }
+
+    let original_size = pixels.len();
+    let mut compressed_data = Vec::new();
+    let mut stats = CompressionStats {
+        original_size,
+        compressed_size: 0,
+        total_lines: height,
+        repeated_lines: 0,
+        unique_lines: 0,
+    };
+
+    let mut row = 0;
+    while row < height {
+        let start = row * bytes_per_line;
+        let end = start + bytes_per_line;
+        let current_line = &pixels[start..end];
+        
+        // Count how many consecutive rows are the same
+        let mut repeat_count = 1;
+        while repeat_count < 256 && row + repeat_count < height {
+            let next_start = (row + repeat_count) * bytes_per_line;
+            let next_end = next_start + bytes_per_line;
+            if &pixels[next_start..next_end] == current_line {
+                repeat_count += 1;
+            } else {
+                break;
+            }
+        }
+        
+        // Update statistics
+        stats.unique_lines += 1;
+        if repeat_count > 1 {
+            stats.repeated_lines += repeat_count - 1;
+        }
+        
+        // Write line repeat count
+        compressed_data.push((repeat_count - 1) as u8);
+        
+        // Compress and write the line data
+        pack_line(&mut compressed_data, current_line, chunk_bytes)?;
+        
+        row += repeat_count;
+    }
+    
+    stats.compressed_size = compressed_data.len();
+    writer.write_all(&compressed_data).map_err(StreamError::from)?;
+    Ok(stats)
+}
+
+/// Pack page with CUPS 0x80 optimization (no line repeat)
+pub fn pack_page_cups_optimized<W: Write>(writer: &mut W,
+                                          pixels: &[u8],
+                                          chunk_bytes: usize,
+                                          bytes_per_line: usize,
+                                          height: usize,
+                                          color_space: u32) -> Result<CompressionStats, StreamError> {
+    if pixels.len() != bytes_per_line * height {
+        return Err(StreamError::IO(io::Error::new(io::ErrorKind::InvalidInput, "pixels buffer size mismatch")));
+    }
+
+    let original_size = pixels.len();
+    let mut compressed_data = Vec::new();
+    let mut stats = CompressionStats {
+        original_size,
+        compressed_size: 0,
+        total_lines: height,
+        repeated_lines: 0,
+        unique_lines: 0, // Will be calculated during processing
+    };
+
+    // CUPS mode: use line repeat + 0x80 optimization (dual optimization)
+    let mut row = 0;
+    while row < height {
+        let start = row * bytes_per_line;
+        let end = start + bytes_per_line;
+        let current_line = &pixels[start..end];
+        
+        // Count how many consecutive rows are the same (restore line repeat logic)
+        let mut repeat_count = 1;
+        while repeat_count < 256 && row + repeat_count < height {
+            let next_start = (row + repeat_count) * bytes_per_line;
+            let next_end = next_start + bytes_per_line;
+            if &pixels[next_start..next_end] == current_line {
+                repeat_count += 1;
+            } else {
+                break;
+            }
+        }
+        
+        // Update statistics
+        stats.unique_lines += 1;
+        if repeat_count > 1 {
+            stats.repeated_lines += repeat_count - 1;
+        }
+        
+        // Write line repeat count (KEY: this was missing!)
+        compressed_data.push((repeat_count - 1) as u8);
+        
+        // Compress with 0x80 optimization (difference from standard PWG)
+        pack_line_with_eol(&mut compressed_data, current_line, chunk_bytes, color_space)?;
+        
+        row += repeat_count;
+    }
+    
+    stats.compressed_size = compressed_data.len();
+    writer.write_all(&compressed_data).map_err(StreamError::from)?;
+    Ok(stats)
+}
+
+/// Compression mode for PWG page
+#[derive(Debug, Clone, Copy)]
+pub enum CompressionMode {
+    StandardPWG,     // Standard PWG with line repeat
+    CupsOptimized,   // CUPS extension with 0x80 end-of-line optimization
+}
+
+/// Write a full PWG stream (sync word + header + packed image data) from raw pixels
+pub fn write_pwg_page<W: Write>(writer: &mut W,
+                                params: &EncodeParams,
+                                pixels: &[u8],
+                                write_syncword: bool) -> Result<(), StreamError> {
+    if write_syncword {
+        writer.write_all(PWG_SYNC_WORD).map_err(StreamError::from)?;
+    }
+
+    write_header(writer, params)?;
+
+    let bpp = params.bits_per_pixel()? as usize;
+    let chunk_bytes = if bpp == 1 { 1 } else { bpp / 8 };
+    let bytes_per_line = params.bytes_per_line()? as usize;
+    let height = params.height as usize;
+
+    pack_page_from_buf(writer, pixels, chunk_bytes, bytes_per_line, height)
+}
+
+/// Write a PWG page with compression statistics
+pub fn write_pwg_page_with_stats<W: Write>(writer: &mut W,
+                                           params: &EncodeParams,
+                                           pixels: &[u8],
+                                           write_syncword: bool,
+                                           mode: CompressionMode) -> Result<CompressionStats, StreamError> {
+    if write_syncword {
+        writer.write_all(PWG_SYNC_WORD).map_err(StreamError::from)?;
+    }
+
+    write_header(writer, params)?;
+
+    let bpp = params.bits_per_pixel()? as usize;
+    let chunk_bytes = if bpp == 1 { 1 } else { bpp / 8 };
+    let bytes_per_line = params.bytes_per_line()? as usize;
+    let height = params.height as usize;
+
+    match mode {
+        CompressionMode::StandardPWG => pack_page_with_stats(writer, pixels, chunk_bytes, bytes_per_line, height),
+        CompressionMode::CupsOptimized => pack_page_cups_optimized(writer, pixels, chunk_bytes, bytes_per_line, height, params.color_space),
+    }
 }
 
 #[test]

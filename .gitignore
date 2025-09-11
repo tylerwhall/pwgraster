@@ -1,3 +1,8 @@
 target/
 **/*.rs.bk
 Cargo.lock
+.vs
+CLAUDE.md
+.claude
+.spec-workflow
+test
