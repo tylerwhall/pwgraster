@@ -17,8 +17,16 @@ png = { version = "0.16", optional = true }
 clap = { version = "4.5", features = ["derive"] }
 chrono = "0.4"
 
+[dev-dependencies]
+criterion = { version = "0.5", features = ["html_reports"] }
+cargo-fuzz = "0.11"
+
 [features]
 default = ["png"]
+
+[[bench]]
+name = "pwg_benchmark"
+harness = false
 
 [[bin]]
 name = "pwg2png"

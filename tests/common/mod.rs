@@ -80,40 +80,40 @@ pub fn create_minimal_pwg(path: &Path) -> std::io::Result<()> {
     let pwg_raster = b"PwgRaster\0";
     header[0..pwg_raster.len()].copy_from_slice(pwg_raster);
     
-    // 设置基本参数（小端序）
+    // 设置基本参数（大端序 - PWG格式要求）
     // 注意：头部偏移量基于PageHeader结构体定义
     
     // HWResolution @ offset 276 (8 bytes: 2 x uint32)
-    header[276..280].copy_from_slice(&300u32.to_le_bytes());
-    header[280..284].copy_from_slice(&300u32.to_le_bytes());
+    header[276..280].copy_from_slice(&300u32.to_be_bytes());
+    header[280..284].copy_from_slice(&300u32.to_be_bytes());
     
     // PageSize @ offset 352 (8 bytes: Width, Height)
-    header[352..356].copy_from_slice(&612u32.to_le_bytes()); // Width: Letter size in points
-    header[356..360].copy_from_slice(&792u32.to_le_bytes()); // Height: Letter size in points
+    header[352..356].copy_from_slice(&612u32.to_be_bytes()); // Width: Letter size in points
+    header[356..360].copy_from_slice(&792u32.to_be_bytes()); // Height: Letter size in points
     
     // Width @ offset 372
-    header[372..376].copy_from_slice(&1u32.to_le_bytes());
+    header[372..376].copy_from_slice(&1u32.to_be_bytes());
     
     // Height @ offset 376
-    header[376..380].copy_from_slice(&1u32.to_le_bytes());
+    header[376..380].copy_from_slice(&1u32.to_be_bytes());
     
     // BitsPerColor @ offset 384
-    header[384..388].copy_from_slice(&8u32.to_le_bytes());
+    header[384..388].copy_from_slice(&8u32.to_be_bytes());
     
     // BitsPerPixel @ offset 388
-    header[388..392].copy_from_slice(&8u32.to_le_bytes());
+    header[388..392].copy_from_slice(&8u32.to_be_bytes());
     
     // BytesPerLine @ offset 392
-    header[392..396].copy_from_slice(&1u32.to_le_bytes());
+    header[392..396].copy_from_slice(&1u32.to_be_bytes());
     
     // ColorOrder @ offset 396 - 0 for chunked
-    header[396..400].copy_from_slice(&0u32.to_le_bytes());
+    header[396..400].copy_from_slice(&0u32.to_be_bytes());
     
     // ColorSpace @ offset 400 - 18 for sGray
-    header[400..404].copy_from_slice(&18u32.to_le_bytes());
+    header[400..404].copy_from_slice(&18u32.to_be_bytes());
     
     // NumColors @ offset 420
-    header[420..424].copy_from_slice(&1u32.to_le_bytes());
+    header[420..424].copy_from_slice(&1u32.to_be_bytes());
     
     file.write_all(&header)?;
     

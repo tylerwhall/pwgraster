@@ -30,462 +30,25 @@
 #[macro_use]
 extern crate enum_primitive;
 
+// 声明新模块
+pub mod error;
+pub mod codec;
+pub mod format_detector;
+pub mod streaming;
+// types模块稍后会从内嵌改为独立文件
+
 use std::io::{self, Read, Write};
-use byteorder::{ReadBytesExt, BigEndian, ByteOrder};
+use byteorder::{BigEndian, ByteOrder};
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum ErrorKind {
-    UnterminatedString,
-    InvalidUTF8,
-    BadPwgRasterString,
-    BadEnumValue(u32),
-    /// A reserved field contained a non-zero byte
-    NonZeroReserved,
-    /// The unused high byte was set in SrgbColor
-    InvalidColor,
-}
+// 使用error模块中的定义
+pub use error::{Error, ErrorKind, StreamError};
 
-#[derive(Debug)]
-pub struct Error {
-    field: &'static str,
-    offset: usize,
-    err: ErrorKind,
-}
-
-impl std::fmt::Display for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "header error at field '{}' (offset {}): {:?}", self.field, self.offset, self.err)
-    }
-}
-
-impl std::error::Error for Error {}
-
-#[derive(Debug)]
-pub enum StreamError {
-    /// Decoding a header field failed
-    HeaderError(Error),
-    /// Error from Read or Write
-    IO(io::Error),
-    /// Initial sync word != PWG_SYNC_WORD
-    BadSyncWord,
-    /// Pixel repeat exceeded line length
-    LineOverflow,
-    /// Line repeat exceeded image height
-    HeightOverflow,
-    /// bpp is not 1 or a multiple of 8
-    UnsupportedBpp,
-}
-
-impl From<Error> for StreamError {
-    fn from(e: Error) -> Self {
-        StreamError::HeaderError(e)
-    }
-}
-
-impl From<io::Error> for StreamError {
-    fn from(e: io::Error) -> Self {
-        StreamError::IO(e)
-    }
-}
+// 使用codec模块中的编解码函数，避免重复定义
+#[allow(unused_imports)]
+use codec::{unpack_page, unpack_page_cups, CompressionStats, pack_page_from_buf, pack_page_with_stats, pack_page_cups_optimized};
 
 /// Data types used in the PWG header
-pub mod types {
-    use std::str;
-    use byteorder::{ByteOrder, BigEndian};
-    use enum_primitive::FromPrimitive;
-    use memchr::memchr;
-    use crate::ErrorKind;
-
-    pub trait PWGType<'a>: Sized {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind>;
-    }
-
-    // Marker for enums that should be represented as u32.
-    // This is currently all of them.
-    pub trait EnumU32: FromPrimitive {}
-
-    impl<'a, T: EnumU32> PWGType<'a> for T {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            let val = BigEndian::read_u32(buf);
-            Self::from_u32(val).ok_or(ErrorKind::BadEnumValue(val))
-        }
-    }
-
-    // 4.3.1.1
-    pub type Boolean = bool;
-
-    impl<'a> PWGType<'a> for Boolean {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            let val = BigEndian::read_u32(buf);
-            Ok(val != 0)
-        }
-    }
-
-    // 4.3.1.2
-    #[derive(Debug, PartialEq, Eq)]
-    pub struct CString<'a>(pub &'a str);
-
-    impl<'a> PWGType<'a> for CString<'a> {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            if let Some(end) = memchr(0, buf) {
-                str::from_utf8(&buf[0..end])
-                    .map(|s| CString(s))
-                    .map_err(|_| ErrorKind::InvalidUTF8)
-            } else {
-                Err(ErrorKind::UnterminatedString)
-            }
-        }
-    }
-
-    #[test]
-    fn test_cstring() {
-        assert_eq!(CString::deserialize(b"abcd\0abcd").unwrap().0, "abcd")
-    }
-
-    // 4.3.1.3
-    enum_from_primitive! {
-    pub enum ColorOrder {
-        // Chunky pixels, e.g. CMYK CMYK CMYK ...
-        Chunky = 0,
-    }
-    }
-
-    impl EnumU32 for ColorOrder {}
-
-    // 4.3.1.4
-    enum_from_primitive! {
-    pub enum ColorSpace {
-        // Device RGB (red green blue)
-        Rgb = 1,
-        // Device black
-        Black = 3,
-        // Device CMYK (cyan magenta yellow black)
-        Cmyk = 6,
-        // sRGB grayscale
-        Sgray = 18,
-        // sRGB color
-        Srgb = 19,
-        // Adobe RGB color
-        AdobeRgb = 20,
-        // Device color, 1 colorant
-        Device1 = 48,
-        // Device color, 2 colorants
-        Device2 = 49,
-        // Device color, 3 colorants
-        Device3 = 50,
-        // Device color, 4 colorants
-        Device4 = 51,
-        // Device color, 5 colorants
-        Device5 = 52,
-        // Device color, 6 colorants
-        Device6 = 53,
-        // Device color, 7 colorants
-        Device7 = 54,
-        // Device color, 8 colorants
-        Device8 = 55,
-        // Device color, 9 colorants
-        Device9 = 56,
-        // Device color, 10 colorants
-        Device10 = 57,
-        // Device color, 11 colorants
-        Device11 = 58,
-        // Device color, 12 colorants
-        Device12 = 59,
-        // Device color, 13 colorants
-        Device13 = 60,
-        // Device color, 14 colorants
-        Device14 = 61,
-        // Device color, 15 colorants
-        Device15 = 62,
-    }
-    }
-
-    impl EnumU32 for ColorSpace {}
-
-    // 4.3.1.5
-    enum_from_primitive! {
-    pub enum Edge {
-        // The short edge of the media is first.
-        ShortEdgeFirst = 0,
-        // The long edge of the media is first.
-        LongEdgeFirst = 1,
-    }
-    }
-
-    impl EnumU32 for Edge {}
-
-    // 4.3.1.6
-    pub type Integer = i32;
-
-    impl<'a> PWGType<'a> for Integer {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            Ok(BigEndian::read_i32(buf))
-        }
-    }
-
-    // 4.3.1.7
-    enum_from_primitive! {
-    pub enum MediaPosition {
-        // Default or automatically selected source.
-        Auto = 0,
-        // The primary or main source.
-        Main = 1,
-        // The secondary or alternate source.
-        Alternate = 2,
-        // The large capacity source.
-        LargeCapacity = 3,
-        // The manual feed source.
-        Manual = 4,
-        // The envelope feed source.
-        Envelope = 5,
-        // The CD/DVD/Bluray disc source.
-        Disc = 6,
-        // The photo media source.
-        Photo = 7,
-        // The Hagaki media source.
-        Hagaki = 8,
-        // The primary or main roll.
-        MainRoll = 9,
-        // The secondary or alternate roll.
-        AlternateRoll = 10,
-        // The topmost source.
-        Top = 11,
-        // The middle source.
-        Middle = 12,
-        // The bottommost source.
-        Bottom = 13,
-        // The side source.
-        Side = 14,
-        // The leftmost source.
-        Left = 15,
-        // The rightmost source.
-        Right = 16,
-        // The center source.
-        Center = 17,
-        // The rear source.
-        Rear = 18,
-        // The by-pass or multi-purpose source.
-        ByPassTray = 19,
-        // Tray 1.
-        Tray1 = 20,
-        // Tray 2.
-        Tray2 = 21,
-        // Tray 3.
-        Tray3 = 22,
-        // Tray 4.
-        Tray4 = 23,
-        // Tray 5.
-        Tray5 = 24,
-        // Tray 6.
-        Tray6 = 25,
-        // Tray 7.
-        Tray7 = 26,
-        // Tray 8.
-        Tray8 = 27,
-        // Tray 9.
-        Tray9 = 28,
-        // Tray 10.
-        Tray10 = 29,
-        // Tray 11.
-        Tray11 = 30,
-        // Tray 12.
-        Tray12 = 31,
-        // Tray 13.
-        Tray13 = 32,
-        // Tray 14.
-        Tray14 = 33,
-        // Tray 15.
-        Tray15 = 34,
-        // Tray 16.
-        Tray16 = 35,
-        // Tray 17.
-        Tray17 = 36,
-        // Tray 18.
-        Tray18 = 37,
-        // Tray 19.
-        Tray19 = 38,
-        // Tray 20.
-        Tray20 = 39,
-        // Roll 1.
-        Roll1 = 40,
-        // Roll 2.
-        Roll2 = 41,
-        // Roll 3.
-        Roll3 = 42,
-        // Roll 4.
-        Roll4 = 43,
-        // Roll 5.
-        Roll5 = 44,
-        // Roll 6.
-        Roll6 = 45,
-        // Roll 7.
-        Roll7 = 46,
-        // Roll 8.
-        Roll8 = 47,
-        // Roll 9.
-        Roll9 = 48,
-        // Roll 10.
-        Roll10 = 49,
-    }
-    }
-
-    impl EnumU32 for MediaPosition {}
-
-    // 4.3.1.8
-    enum_from_primitive! {
-    pub enum Orientation {
-        //Not rotated
-        Portrait = 0,
-        // Rotated 90 degrees counter-clockwise
-        Landscape = 1,
-        // Rotated 180 degrees
-        ReversePortrait = 2,
-        // Rotated 90 degrees clockwise
-        ReverseLandscape = 3,
-    }
-    }
-
-    impl EnumU32 for Orientation {}
-
-    // 4.3.1.9
-    enum_from_primitive! {
-    pub enum PrintQuality {
-        // The default print quality.
-        Default = 0,
-        // Draft/fast print quality.
-        Draft = 3,
-        // Normal print quality.
-        Normal = 4,
-        // High/best/photo print quality.
-        High = 5,
-    }
-    }
-
-    impl EnumU32 for PrintQuality {}
-
-    // 4.3.1.10
-    pub struct Reserved;
-
-    impl<'a> PWGType<'a> for Reserved {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            for byte in buf {
-                if *byte != 0 {
-                    return Err(ErrorKind::NonZeroReserved);
-                }
-            }
-            Ok(Reserved)
-        }
-    }
-
-    // 4.3.1.11
-    pub struct SrgbColor(u32);
-
-    impl SrgbColor {
-        pub fn red(&self) -> u8 {
-            (self.0 >> 16) as u8
-        }
-
-        pub fn green(&self) -> u8 {
-            (self.0 >> 8) as u8
-        }
-
-        pub fn blue(&self) -> u8 {
-            self.0 as u8
-        }
-    }
-
-    impl<'a> PWGType<'a> for SrgbColor {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            let val = BigEndian::read_u32(buf);
-            if (val & 0xff000000) != 0 {
-                Err(ErrorKind::InvalidColor)
-            } else {
-                Ok(SrgbColor(val))
-            }
-        }
-    }
-
-    // 4.3.1.12
-    pub type UnsignedInteger = u32;
-
-    impl<'a> PWGType<'a> for UnsignedInteger {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            Ok(BigEndian::read_u32(buf))
-        }
-    }
-
-    // 4.3.1.13
-    #[allow(dead_code)]
-    pub struct VendorData<'a>(&'a [u8]);
-
-    impl<'a> PWGType<'a> for VendorData<'a> {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            Ok(VendorData(buf))
-        }
-    }
-
-    // 4.3.1.14
-    enum_from_primitive! {
-    pub enum When {
-        // Never apply feature.
-        Never = 0,
-        // Apply feature after current document/file.
-        AfterDocument = 1,
-        // Apply feature after current job.
-        AfterJob = 2,
-        // Apply feature after current set/copy.
-        AfterSet = 3,
-        // Apply feature after current page.
-        AfterPage = 4,
-    }
-    }
-
-    impl EnumU32 for When {}
-
-    // 4.3.2.1
-    pub struct PwgRaster<'a>(pub CString<'a>);
-
-    impl<'a> PWGType<'a> for PwgRaster<'a> {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            let s = CString::deserialize(buf)?;
-            if s.0 == "PwgRaster" {
-                Ok(PwgRaster(s))
-            } else {
-                Err(ErrorKind::BadPwgRasterString)
-            }
-        }
-    }
-
-    // 4.3.2.2
-    pub struct HwResolution {
-        pub feed_res_dpi: UnsignedInteger,
-        pub cross_feed_res_dpi: UnsignedInteger,
-    }
-
-    impl<'a> PWGType<'a> for HwResolution {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            Ok(HwResolution {
-                   feed_res_dpi: UnsignedInteger::deserialize(&buf[..4])?,
-                   cross_feed_res_dpi: UnsignedInteger::deserialize(&buf[4..])?,
-               })
-        }
-    }
-
-    // 4.3.3.11
-    pub struct PageSize {
-        pub width: UnsignedInteger,
-        pub height: UnsignedInteger,
-    }
-
-    impl<'a> PWGType<'a> for PageSize {
-        fn deserialize(buf: &'a [u8]) -> Result<Self, ErrorKind> {
-            Ok(PageSize {
-                   width: UnsignedInteger::deserialize(&buf[..4])?,
-                   height: UnsignedInteger::deserialize(&buf[4..])?,
-               })
-        }
-    }
-}
+pub mod types;
 
 use types::*;
 
@@ -539,7 +102,7 @@ macro_rules! make_struct {
 }
 
 /// 4 bytes found at the beginning of PWG data
-pub const PWG_SYNC_WORD: &'static [u8; 4] = b"RaS2";
+pub const PWG_SYNC_WORD: &[u8; 4] = b"RaS2";
 /// Size of the fixed-length PWG header for each page
 pub const PWG_HEADER_SIZE: usize = 1796;
 
@@ -619,26 +182,116 @@ impl<'a> PageHeader<'a> {
     /// handle any errors as they are encountered.
     ///
     /// This ignores reserved fields but returns the first error encountered in
-    /// other fields.
-    pub fn validate(&self) -> Result<(), Error> {
+    /// other fields. Also validates BytesPerLine field consistency.
+    pub fn validate(&self) -> Result<(), StreamError> {
+        // First run the standard validation
         self.validate_filter(|e| match e {
                                  Error { err: ErrorKind::NonZeroReserved, .. } => Ok(()),
-                                 _ => Err(e),
-                             })
+                                 _ => Err(StreamError::HeaderError(e)),
+                             })?;
+        
+        // Validate non-zero dimensions and bit depth
+        let width = self.Width().map_err(StreamError::HeaderError)?;
+        let height = self.Height().map_err(StreamError::HeaderError)?;
+        let bits_per_pixel = self.BitsPerPixel().map_err(StreamError::HeaderError)?;
+        let bits_per_color = self.BitsPerColor().map_err(StreamError::HeaderError)?;
+        let num_colors = self.NumColors().map_err(StreamError::HeaderError)?;
+        
+        if width == 0 || height == 0 {
+            return Err(StreamError::HeaderError(Error {
+                field: "Width/Height",
+                offset: 372,
+                err: ErrorKind::BadEnumValue(0),
+            }));
+        }
+        
+        if bits_per_pixel == 0 || bits_per_color == 0 || num_colors == 0 {
+            return Err(StreamError::HeaderError(Error {
+                field: "BitsPerPixel/Color/NumColors",
+                offset: 388,
+                err: ErrorKind::BadEnumValue(0),
+            }));
+        }
+        
+        // Validate BitsPerPixel consistency with BitsPerColor * NumColors
+        let expected_bpp = bits_per_color * num_colors;
+        if bits_per_pixel != expected_bpp {
+            return Err(StreamError::HeaderError(Error {
+                field: "BitsPerPixel",
+                offset: 388,
+                err: ErrorKind::BytesPerLineMismatch {
+                    expected: expected_bpp,
+                    actual: bits_per_pixel,
+                },
+            }));
+        }
+        
+        // Validate BitsPerPixel is supported (must be a multiple of 8 or 1)
+        self.chunk_bytes()?;
+        
+        // Then validate BytesPerLine consistency
+        self.validate_bytes_per_line()?;
+        
+        Ok(())
     }
 
     /// Attempt to unpack all values, calling a function to
     /// handle any errors as they are encountered.
     ///
     /// Warning! This validates that reserved fields are set to 0 so code using
-    /// this may not be future-proof.
-    pub fn validate_withreserved(&self) -> Result<(), Error> {
-        self.validate_filter(|e| Err(e))
+    /// this may not be future-proof. Also validates BytesPerLine field consistency.
+    pub fn validate_withreserved(&self) -> Result<(), StreamError> {
+        // First run the full validation including reserved fields
+        self.validate_filter(|e| Err(StreamError::HeaderError(e)))?;
+        
+        // Validate non-zero dimensions and bit depth
+        let width = self.Width().map_err(StreamError::HeaderError)?;
+        let height = self.Height().map_err(StreamError::HeaderError)?;
+        let bits_per_pixel = self.BitsPerPixel().map_err(StreamError::HeaderError)?;
+        let bits_per_color = self.BitsPerColor().map_err(StreamError::HeaderError)?;
+        let num_colors = self.NumColors().map_err(StreamError::HeaderError)?;
+        
+        if width == 0 || height == 0 {
+            return Err(StreamError::HeaderError(Error {
+                field: "Width/Height",
+                offset: 372,
+                err: ErrorKind::BadEnumValue(0),
+            }));
+        }
+        
+        if bits_per_pixel == 0 || bits_per_color == 0 || num_colors == 0 {
+            return Err(StreamError::HeaderError(Error {
+                field: "BitsPerPixel/Color/NumColors",
+                offset: 388,
+                err: ErrorKind::BadEnumValue(0),
+            }));
+        }
+        
+        // Validate BitsPerPixel consistency with BitsPerColor * NumColors
+        let expected_bpp = bits_per_color * num_colors;
+        if bits_per_pixel != expected_bpp {
+            return Err(StreamError::HeaderError(Error {
+                field: "BitsPerPixel",
+                offset: 388,
+                err: ErrorKind::BytesPerLineMismatch {
+                    expected: expected_bpp,
+                    actual: bits_per_pixel,
+                },
+            }));
+        }
+        
+        // Validate BitsPerPixel is supported (must be a multiple of 8 or 1)
+        self.chunk_bytes()?;
+        
+        // Then validate BytesPerLine consistency
+        self.validate_bytes_per_line()?;
+        
+        Ok(())
     }
 
     /// Return the image's smallest unit of pixel values in bytes. This is the
     /// bpp of the image or 1 in the case of packed 1-bit pixels.
-    fn chunk_bytes(&self) -> Result<usize, StreamError> {
+    pub fn chunk_bytes(&self) -> Result<usize, StreamError> {
         match self.BitsPerPixel()? {
             // 1bpp is packed into bytes
             1 => Ok(1),
@@ -653,8 +306,41 @@ impl<'a> PageHeader<'a> {
     /// 1 bpp data will remain packed 8 pixel in a byte. Pixels are packed into
     /// a stream of bytes, i.e. 2 24bpp pixels are represented as 6 contiguous
     /// bytes.
-    pub fn bytes_per_line(&self) -> Result<usize, Error> {
-        Ok((self.Width()? as usize * self.BitsPerPixel()? as usize + 7) / 8)
+    pub fn bytes_per_line(&self) -> Result<usize, StreamError> {
+        let width = self.Width().map_err(StreamError::HeaderError)? as usize;
+        let bpp = self.BitsPerPixel().map_err(StreamError::HeaderError)? as usize;
+        
+        // Check for potential overflow in multiplication
+        let total_bits = width.checked_mul(bpp)
+            .ok_or_else(|| StreamError::ImageTooLarge {
+                width: width as u32,
+                height: 0, // Height not relevant for this calculation
+                description: "Width * BitsPerPixel calculation would overflow",
+            })?;
+            
+        Ok(total_bits.div_ceil(8))
+    }
+    
+    /// Validate that BytesPerLine field matches the calculated value
+    /// 
+    /// Returns an error if the header's BytesPerLine field doesn't match
+    /// the expected value based on Width and BitsPerPixel.
+    pub fn validate_bytes_per_line(&self) -> Result<(), StreamError> {
+        let calculated = self.bytes_per_line()? as u32;
+        let header_value = self.BytesPerLine().map_err(StreamError::HeaderError)?;
+        
+        if calculated != header_value {
+            return Err(StreamError::HeaderError(Error {
+                field: "BytesPerLine",
+                offset: 392,
+                err: ErrorKind::BytesPerLineMismatch { 
+                    expected: calculated, 
+                    actual: header_value 
+                },
+            }));
+        }
+        
+        Ok(())
     }
 
     /// The size of the unpacked image data in bytes. bytes_per_line * height.
@@ -662,8 +348,68 @@ impl<'a> PageHeader<'a> {
     /// 1 bpp data will remain packed 8 pixel in a byte. Pixels are packed into
     /// a stream of bytes, i.e. 2 24bpp pixels are represented as 6 contiguous
     /// bytes.
-    pub fn image_size_bytes(&self) -> Result<usize, Error> {
-        Ok(self.bytes_per_line()? * self.Height()? as usize)
+    pub fn image_size_bytes(&self) -> Result<usize, StreamError> {
+        let bytes_per_line = self.bytes_per_line()?;
+        let height = self.Height().map_err(StreamError::HeaderError)? as usize;
+        
+        // Set reasonable limits to prevent excessive memory usage
+        const MAX_WIDTH: usize = 65536;  // 64K pixels
+        const MAX_HEIGHT: usize = 65536; // 64K pixels
+        const MAX_TOTAL_PIXELS: usize = 268_435_456; // 256M pixels (16K x 16K)
+        const MAX_IMAGE_SIZE: usize = 1_073_741_824; // 1GB
+        
+        let width = self.Width().map_err(StreamError::HeaderError)? as usize;
+        
+        // Check individual dimension limits
+        if width > MAX_WIDTH {
+            return Err(StreamError::ImageTooLarge {
+                width: width as u32,
+                height: height as u32,
+                description: "Width exceeds maximum allowed (65536 pixels)",
+            });
+        }
+        
+        if height > MAX_HEIGHT {
+            return Err(StreamError::ImageTooLarge {
+                width: width as u32,
+                height: height as u32,
+                description: "Height exceeds maximum allowed (65536 pixels)",
+            });
+        }
+        
+        // Check total pixel count
+        let total_pixels = width.checked_mul(height)
+            .ok_or_else(|| StreamError::ImageTooLarge {
+                width: width as u32,
+                height: height as u32,
+                description: "Width * Height calculation would overflow",
+            })?;
+            
+        if total_pixels > MAX_TOTAL_PIXELS {
+            return Err(StreamError::ImageTooLarge {
+                width: width as u32,
+                height: height as u32,
+                description: "Total pixel count exceeds maximum allowed (256M pixels)",
+            });
+        }
+        
+        // Check final image size with overflow protection
+        let image_size = bytes_per_line.checked_mul(height)
+            .ok_or_else(|| StreamError::ImageTooLarge {
+                width: width as u32,
+                height: height as u32,
+                description: "BytesPerLine * Height calculation would overflow",
+            })?;
+            
+        if image_size > MAX_IMAGE_SIZE {
+            return Err(StreamError::ImageTooLarge {
+                width: width as u32,
+                height: height as u32,
+                description: "Image size exceeds maximum allowed (1GB)",
+            });
+        }
+        
+        Ok(image_size)
     }
 
     pub fn unpack_page<R: Read, W: Write>(&self,
@@ -673,182 +419,23 @@ impl<'a> PageHeader<'a> {
         let chunk_bytes = self.chunk_bytes()?;
         let bytes_per_line = self.bytes_per_line()?;
         let height = self.Height()? as usize;
+        let color_space = self.ColorSpace()? as u32;
 
-        unpack_page(reader, writer, chunk_bytes, bytes_per_line, height)
+        // 使用 CUPS 兼容的解码器，它能同时处理标准 PWG 和 CUPS 0x80 扩展
+        unpack_page_cups(reader, writer, chunk_bytes, bytes_per_line, height, color_space)
     }
 }
 
-/// Get fill byte value based on color space for 0x80 optimization
-fn get_fill_byte(color_space: u32) -> u8 {
-    match color_space {
-        1 => 0xFF,   // RGB - white
-        3 => 0xFF,   // Black - white (in B&W printing, white is "empty")
-        6 => 0x00,   // CMYK - black (no ink)
-        18 => 0xFF,  // sGray - white
-        19 => 0xFF,  // sRGB - white
-        20 => 0xFF,  // AdobeRGB - white
-        48..=62 => 0x00,  // Device1-15 - black (no ink)
-        _ => 0x00,   // Default to black
-    }
-}
+// get_fill_byte已移至codec模块
 
-/// Stream PWG image data from a reader to a writer
-///
-/// The reader must point to the image data found immediately after the header.
-pub fn unpack_page<R: Read, W: Write>(reader: &mut R,
-                                      writer: &mut W,
-                                      chunk_bytes: usize,
-                                      bytes_per_line: usize,
-                                      height: usize)
-                                      -> Result<(), StreamError> {
-    let mut pixel_buf = Vec::with_capacity(chunk_bytes);
-    pixel_buf.resize(chunk_bytes, 0);
-    let mut line_buf = Vec::with_capacity(bytes_per_line);
-    line_buf.resize(bytes_per_line, 0);
-
-    let mut lines_complete = 0;
-    while lines_complete < height {
-        let line_repeat = reader.read_u8()? as usize + 1;
-        let mut line_bytes = 0;
-
-        if (lines_complete + line_repeat) > height {
-            return Err(StreamError::HeightOverflow);
-        }
-
-        while line_bytes < bytes_per_line {
-            let count = reader.read_u8()?;
-            if count < 128 {
-                let repeat_count = count + 1;
-                reader.read_exact(&mut pixel_buf[..])?;
-
-                let repeat_length = pixel_buf.len() * repeat_count as usize;
-                if (bytes_per_line - line_bytes) < repeat_length {
-                    return Err(StreamError::LineOverflow);
-                }
-
-                for _ in 0..repeat_count {
-                    line_buf[line_bytes..line_bytes + pixel_buf.len()]
-                        .clone_from_slice(&pixel_buf[..]);
-                    line_bytes += pixel_buf.len();
-                }
-            } else {
-                let count = 257 - count as usize;
-                let byte_count = count * pixel_buf.len();
-
-                if (bytes_per_line - line_bytes) < byte_count {
-                    return Err(StreamError::LineOverflow);
-                }
-                reader
-                    .read_exact(&mut line_buf[line_bytes..line_bytes + byte_count])?;
-                line_bytes += byte_count;
-            }
-        }
-
-        for _ in 0..line_repeat {
-            writer.write_all(&line_buf[..])?;
-            lines_complete += 1;
-        }
-    }
-    Ok(())
-}
+// unpack_page已移至codec模块
 
 /// Stream PWG image data with CUPS 0x80 support
 ///
 /// The reader must point to the image data found immediately after the header.
 /// This version supports CUPS 0x80 end-of-line optimization.
-pub fn unpack_page_cups<R: Read, W: Write>(reader: &mut R,
-                                           writer: &mut W,
-                                           chunk_bytes: usize,
-                                           bytes_per_line: usize,
-                                           height: usize,
-                                           color_space: u32)
-                                           -> Result<(), StreamError> {
-    let mut pixel_buf = Vec::with_capacity(chunk_bytes);
-    pixel_buf.resize(chunk_bytes, 0);
-    let mut line_buf = Vec::with_capacity(bytes_per_line);
-    line_buf.resize(bytes_per_line, 0);
-
-    let mut lines_complete = 0;
-    while lines_complete < height {
-        let line_repeat = reader.read_u8()? as usize + 1;
-        let mut line_bytes = 0;
-
-        if (lines_complete + line_repeat) > height {
-            return Err(StreamError::HeightOverflow);
-        }
-
-        while line_bytes < bytes_per_line {
-            let count = reader.read_u8()?;
-            if count == 128 {
-                // CUPS extension: 0x80 means clear to end of line
-                let fill_byte = get_fill_byte(color_space);
-                let remaining = bytes_per_line - line_bytes;
-                for i in 0..remaining {
-                    line_buf[line_bytes + i] = fill_byte;
-                }
-                line_bytes = bytes_per_line;  // Done with this line
-            } else if count < 128 {
-                let repeat_count = count + 1;
-                reader.read_exact(&mut pixel_buf[..])?;
-
-                let repeat_length = pixel_buf.len() * repeat_count as usize;
-                if (bytes_per_line - line_bytes) < repeat_length {
-                    return Err(StreamError::LineOverflow);
-                }
-
-                for _ in 0..repeat_count {
-                    line_buf[line_bytes..line_bytes + pixel_buf.len()]
-                        .clone_from_slice(&pixel_buf[..]);
-                    line_bytes += pixel_buf.len();
-                }
-            } else {
-                let count = 257 - count as usize;
-                let byte_count = count * pixel_buf.len();
-
-                if (bytes_per_line - line_bytes) < byte_count {
-                    return Err(StreamError::LineOverflow);
-                }
-                reader
-                    .read_exact(&mut line_buf[line_bytes..line_bytes + byte_count])?;
-                line_bytes += byte_count;
-            }
-        }
-
-        for _ in 0..line_repeat {
-            writer.write_all(&line_buf[..])?;
-            lines_complete += 1;
-        }
-    }
-    Ok(())
-}
-
-/// Compression statistics
-#[derive(Debug)]
-pub struct CompressionStats {
-    pub original_size: usize,
-    pub compressed_size: usize,
-    pub total_lines: usize,
-    pub repeated_lines: usize,
-    pub unique_lines: usize,
-}
-
-impl CompressionStats {
-    pub fn compression_ratio(&self) -> f32 {
-        if self.original_size == 0 {
-            0.0
-        } else {
-            (self.compressed_size as f32 / self.original_size as f32) * 100.0
-        }
-    }
-    
-    pub fn repeat_ratio(&self) -> f32 {
-        if self.total_lines == 0 {
-            0.0
-        } else {
-            (self.repeated_lines as f32 / self.total_lines as f32) * 100.0
-        }
-    }
-}
+// unpack_page_cups已移至codec模块
+// CompressionStats已移至codec模块
 
 /// Template header data from an existing PWG file
 #[derive(Debug, Clone)]
@@ -903,14 +490,35 @@ impl EncodeParams {
 
     fn bytes_per_line(&self) -> Result<u32, StreamError> {
         let bpp = self.bits_per_pixel()? as usize;
-        Ok(((self.width as usize * bpp + 7) / 8) as u32)
+        let width = self.width as usize;
+        
+        // Check for overflow in multiplication
+        let total_bits = width.checked_mul(bpp)
+            .ok_or_else(|| StreamError::ImageTooLarge {
+                width: self.width,
+                height: self.height,
+                description: "Width * BitsPerPixel calculation would overflow",
+            })?;
+            
+        let bytes = total_bits.div_ceil(8);
+        
+        // Ensure result fits in u32
+        if bytes > u32::MAX as usize {
+            return Err(StreamError::ImageTooLarge {
+                width: self.width,
+                height: self.height,
+                description: "BytesPerLine exceeds u32::MAX",
+            });
+        }
+        
+        Ok(bytes as u32)
     }
 }
 
 fn write_header<W: Write>(writer: &mut W, params: &EncodeParams) -> Result<(), StreamError> {
     let mut buf = if let Some(ref template) = params.header_template {
         // Start with the template header
-        template.raw_header.clone()
+        template.raw_header
     } else {
         // Start with a blank header
         [0u8; PWG_HEADER_SIZE]
@@ -970,331 +578,10 @@ fn write_header<W: Write>(writer: &mut W, params: &EncodeParams) -> Result<(), S
     writer.write_all(&buf[..]).map_err(StreamError::from)
 }
 
-fn pack_line<W: Write>(writer: &mut W, line: &[u8], chunk_bytes: usize) -> Result<(), StreamError> {
-    let num_pixels = line.len() / chunk_bytes;
-
-    let mut i = 0usize;
-    while i < num_pixels {
-        let remaining = num_pixels - i;
-        
-        // Get current pixel
-        let start = i * chunk_bytes;
-        let current_pixel = &line[start..start + chunk_bytes];
-        
-        // Count how many consecutive pixels are the same
-        let mut repeat_count = 1usize;
-        while repeat_count < remaining && repeat_count < 128 {
-            let next_start = (i + repeat_count) * chunk_bytes;
-            let next_pixel = &line[next_start..next_start + chunk_bytes];
-            if current_pixel == next_pixel {
-                repeat_count += 1;
-            } else {
-                break;
-            }
-        }
-        
-        if repeat_count >= 2 {
-            // Use repeat run (count < 128)
-            // count = repeat_count - 1 (0..127 means repeat 1..128 times)
-            let count_byte = (repeat_count - 1) as u8;
-            writer.write_all(&[count_byte]).map_err(StreamError::from)?;
-            writer.write_all(current_pixel).map_err(StreamError::from)?;
-            i += repeat_count;
-        } else {
-            // Use literal run - find how many consecutive different pixels
-            let mut lit_len = 1usize;
-            while lit_len < remaining && lit_len < 129 {
-                let next_start = (i + lit_len) * chunk_bytes;
-                
-                // Stop if we hit a repeat sequence
-                if lit_len + 1 < remaining {
-                    let next_next_start = (i + lit_len + 1) * chunk_bytes;
-                    let next_pixel = &line[next_start..next_start + chunk_bytes];
-                    let next_next_pixel = &line[next_next_start..next_next_start + chunk_bytes];
-                    if next_pixel == next_next_pixel {
-                        break;
-                    }
-                }
-                lit_len += 1;
-            }
-            
-            // Write literal run (count >= 128)
-            // count = 257 - lit_len (2..129 -> 255..128)
-            let count_byte = (257 - lit_len) as u8;
-            writer.write_all(&[count_byte]).map_err(StreamError::from)?;
-            let end = start + lit_len * chunk_bytes;
-            writer.write_all(&line[start..end]).map_err(StreamError::from)?;
-            i += lit_len;
-        }
-    }
-
-    Ok(())
-}
-
-/// Pack line with CUPS 0x80 end-of-line optimization
-fn pack_line_with_eol<W: Write>(writer: &mut W, 
-                                line: &[u8], 
-                                chunk_bytes: usize,
-                                color_space: u32) -> Result<(), StreamError> {
-    let num_pixels = line.len() / chunk_bytes;
-    
-    // Use unified fill byte determination
-    let fill_byte = get_fill_byte(color_space);
-    
-    // Find the last non-fill pixel from the end
-    let mut end_pixel = num_pixels;
-    while end_pixel > 0 {
-        let pixel_start = (end_pixel - 1) * chunk_bytes;
-        let pixel_end = pixel_start + chunk_bytes;
-        let pixel = &line[pixel_start..pixel_end];
-        
-        // Check if all bytes in this pixel match fill_byte
-        if pixel.iter().all(|&b| b == fill_byte) {
-            end_pixel -= 1;
-        } else {
-            break;
-        }
-    }
-    
-    // Dynamic threshold based on bytes per pixel
-    let min_fill_pixels = match chunk_bytes {
-        1 => 5,   // 1-byte pixels (grayscale)
-        3 => 8,   // 3-byte pixels (RGB)
-        4 => 10,  // 4-byte pixels (CMYK)
-        _ => 8,   // Default
-    };
-    
-    // If significant trailing fill pixels exist, use 0x80 optimization
-    let fill_pixels = num_pixels - end_pixel;
-    
-    // Handle three cases for optimal compression
-    if end_pixel == 0 && num_pixels > 0 {
-        // Case 1: Entire line is fill color - most optimal case
-        // Write minimal data: 1 pixel + 0x80
-        writer.write_all(&[0x00]).map_err(StreamError::from)?; // repeat count = 1
-        let fill_data = vec![fill_byte; chunk_bytes];
-        writer.write_all(&fill_data).map_err(StreamError::from)?;
-        writer.write_all(&[0x80]).map_err(StreamError::from)?; // clear to end of line
-    } else if fill_pixels >= min_fill_pixels && end_pixel > 0 {
-        // Case 2: Significant trailing fill pixels
-        // Compress the non-fill portion normally
-        let mut i = 0usize;
-        while i < end_pixel {
-            let remaining = end_pixel - i;
-            
-            // Get current pixel
-            let start = i * chunk_bytes;
-            let current_pixel = &line[start..start + chunk_bytes];
-            
-            // Count how many consecutive pixels are the same
-            let mut repeat_count = 1usize;
-            while repeat_count < remaining && repeat_count < 128 {
-                let next_start = (i + repeat_count) * chunk_bytes;
-                let next_pixel = &line[next_start..next_start + chunk_bytes];
-                if current_pixel == next_pixel {
-                    repeat_count += 1;
-                } else {
-                    break;
-                }
-            }
-            
-            if repeat_count >= 2 {
-                // Use repeat run
-                let count_byte = (repeat_count - 1) as u8;
-                writer.write_all(&[count_byte]).map_err(StreamError::from)?;
-                writer.write_all(current_pixel).map_err(StreamError::from)?;
-                i += repeat_count;
-            } else {
-                // Use literal run
-                let mut lit_len = 1usize;
-                while lit_len < remaining && lit_len < 129 {
-                    let next_start = (i + lit_len) * chunk_bytes;
-                    
-                    if lit_len + 1 < remaining {
-                        let next_next_start = (i + lit_len + 1) * chunk_bytes;
-                        let next_pixel = &line[next_start..next_start + chunk_bytes];
-                        let next_next_pixel = &line[next_next_start..next_next_start + chunk_bytes];
-                        if next_pixel == next_next_pixel {
-                            break;
-                        }
-                    }
-                    lit_len += 1;
-                }
-                
-                let count_byte = (257 - lit_len) as u8;
-                writer.write_all(&[count_byte]).map_err(StreamError::from)?;
-                let end = start + lit_len * chunk_bytes;
-                writer.write_all(&line[start..end]).map_err(StreamError::from)?;
-                i += lit_len;
-            }
-        }
-        
-        // Write 0x80 to clear to end of line
-        writer.write_all(&[0x80]).map_err(StreamError::from)?;
-    } else {
-        // Case 3: No significant trailing fill, use normal compression
-        pack_line(writer, line, chunk_bytes)?;
-    }
-    
-    Ok(())
-}
-
-fn pack_page_from_buf<W: Write>(writer: &mut W,
-                                pixels: &[u8],
-                                chunk_bytes: usize,
-                                bytes_per_line: usize,
-                                height: usize) -> Result<(), StreamError> {
-    if pixels.len() != bytes_per_line * height {
-        return Err(StreamError::IO(io::Error::new(io::ErrorKind::InvalidInput, "pixels buffer size mismatch")));
-    }
-
-    let mut row = 0;
-    while row < height {
-        let start = row * bytes_per_line;
-        let end = start + bytes_per_line;
-        let current_line = &pixels[start..end];
-        
-        // Count how many consecutive rows are the same
-        let mut repeat_count = 1;
-        while repeat_count < 256 && row + repeat_count < height {
-            let next_start = (row + repeat_count) * bytes_per_line;
-            let next_end = next_start + bytes_per_line;
-            if &pixels[next_start..next_end] == current_line {
-                repeat_count += 1;
-            } else {
-                break;
-            }
-        }
-        
-        // Write line repeat count (0-255, means repeat 1-256 times)
-        writer.write_all(&[(repeat_count - 1) as u8]).map_err(StreamError::from)?;
-        
-        // Compress and write the line data (only once)
-        pack_line(writer, current_line, chunk_bytes)?;
-        
-        row += repeat_count;
-    }
-    Ok(())
-}
 
 
-/// Pack page with statistics
-pub fn pack_page_with_stats<W: Write>(writer: &mut W,
-                                      pixels: &[u8],
-                                      chunk_bytes: usize,
-                                      bytes_per_line: usize,
-                                      height: usize) -> Result<CompressionStats, StreamError> {
-    if pixels.len() != bytes_per_line * height {
-        return Err(StreamError::IO(io::Error::new(io::ErrorKind::InvalidInput, "pixels buffer size mismatch")));
-    }
 
-    let original_size = pixels.len();
-    let mut compressed_data = Vec::new();
-    let mut stats = CompressionStats {
-        original_size,
-        compressed_size: 0,
-        total_lines: height,
-        repeated_lines: 0,
-        unique_lines: 0,
-    };
 
-    let mut row = 0;
-    while row < height {
-        let start = row * bytes_per_line;
-        let end = start + bytes_per_line;
-        let current_line = &pixels[start..end];
-        
-        // Count how many consecutive rows are the same
-        let mut repeat_count = 1;
-        while repeat_count < 256 && row + repeat_count < height {
-            let next_start = (row + repeat_count) * bytes_per_line;
-            let next_end = next_start + bytes_per_line;
-            if &pixels[next_start..next_end] == current_line {
-                repeat_count += 1;
-            } else {
-                break;
-            }
-        }
-        
-        // Update statistics
-        stats.unique_lines += 1;
-        if repeat_count > 1 {
-            stats.repeated_lines += repeat_count - 1;
-        }
-        
-        // Write line repeat count
-        compressed_data.push((repeat_count - 1) as u8);
-        
-        // Compress and write the line data
-        pack_line(&mut compressed_data, current_line, chunk_bytes)?;
-        
-        row += repeat_count;
-    }
-    
-    stats.compressed_size = compressed_data.len();
-    writer.write_all(&compressed_data).map_err(StreamError::from)?;
-    Ok(stats)
-}
-
-/// Pack page with CUPS 0x80 optimization (no line repeat)
-pub fn pack_page_cups_optimized<W: Write>(writer: &mut W,
-                                          pixels: &[u8],
-                                          chunk_bytes: usize,
-                                          bytes_per_line: usize,
-                                          height: usize,
-                                          color_space: u32) -> Result<CompressionStats, StreamError> {
-    if pixels.len() != bytes_per_line * height {
-        return Err(StreamError::IO(io::Error::new(io::ErrorKind::InvalidInput, "pixels buffer size mismatch")));
-    }
-
-    let original_size = pixels.len();
-    let mut compressed_data = Vec::new();
-    let mut stats = CompressionStats {
-        original_size,
-        compressed_size: 0,
-        total_lines: height,
-        repeated_lines: 0,
-        unique_lines: 0, // Will be calculated during processing
-    };
-
-    // CUPS mode: use line repeat + 0x80 optimization (dual optimization)
-    let mut row = 0;
-    while row < height {
-        let start = row * bytes_per_line;
-        let end = start + bytes_per_line;
-        let current_line = &pixels[start..end];
-        
-        // Count how many consecutive rows are the same (restore line repeat logic)
-        let mut repeat_count = 1;
-        while repeat_count < 256 && row + repeat_count < height {
-            let next_start = (row + repeat_count) * bytes_per_line;
-            let next_end = next_start + bytes_per_line;
-            if &pixels[next_start..next_end] == current_line {
-                repeat_count += 1;
-            } else {
-                break;
-            }
-        }
-        
-        // Update statistics
-        stats.unique_lines += 1;
-        if repeat_count > 1 {
-            stats.repeated_lines += repeat_count - 1;
-        }
-        
-        // Write line repeat count (KEY: this was missing!)
-        compressed_data.push((repeat_count - 1) as u8);
-        
-        // Compress with 0x80 optimization (difference from standard PWG)
-        pack_line_with_eol(&mut compressed_data, current_line, chunk_bytes, color_space)?;
-        
-        row += repeat_count;
-    }
-    
-    stats.compressed_size = compressed_data.len();
-    writer.write_all(&compressed_data).map_err(StreamError::from)?;
-    Ok(stats)
-}
 
 /// Compression mode for PWG page
 #[derive(Debug, Clone, Copy)]
@@ -1400,6 +687,109 @@ fn test_unpack() {
     }
 }
 
+#[test]
+fn test_width_dimension_limits() {
+    // 测试Width字段的维度限制（65536像素限制）
+    let mut header_buf = [0u8; PWG_HEADER_SIZE];
+    
+    // 设置超出65536像素限制的宽度
+    let width_bytes = (65537u32).to_be_bytes();
+    let height_bytes = (100u32).to_be_bytes();
+    
+    header_buf[372..376].copy_from_slice(&width_bytes);   // Width
+    header_buf[376..380].copy_from_slice(&height_bytes);  // Height
+    header_buf[388..392].copy_from_slice(&(8u32).to_be_bytes());  // BitsPerPixel
+    header_buf[420..424].copy_from_slice(&(1u32).to_be_bytes());  // NumColors
+    
+    let header = PageHeader::from_buf(&header_buf).unwrap();
+    
+    // image_size_bytes应该返回宽度限制错误
+    match header.image_size_bytes() {
+        Err(StreamError::ImageTooLarge { description, .. }) => {
+            assert!(description.contains("Width"));
+            assert!(description.contains("65536"));
+        }
+        other => panic!("Expected ImageTooLarge error for width limit, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_image_size_limits() {
+    let mut header_buf = [0u8; PWG_HEADER_SIZE];
+    
+    // 测试超大图像尺寸限制
+    // 设置65K x 65K = 4G像素，应该被拒绝
+    let large_dim = 65536u32;
+    let width_bytes = large_dim.to_be_bytes();
+    let height_bytes = large_dim.to_be_bytes();
+    
+    header_buf[372..376].copy_from_slice(&width_bytes);  // Width
+    header_buf[376..380].copy_from_slice(&height_bytes); // Height
+    header_buf[388..392].copy_from_slice(&(24u32).to_be_bytes()); // BitsPerPixel
+    header_buf[420..424].copy_from_slice(&(3u32).to_be_bytes());  // NumColors
+    
+    let header = PageHeader::from_buf(&header_buf).unwrap();
+    
+    // image_size_bytes应该返回图像过大错误
+    match header.image_size_bytes() {
+        Err(StreamError::ImageTooLarge { width, height, description }) => {
+            assert_eq!(width, large_dim);
+            assert_eq!(height, large_dim);
+            assert!(description.contains("256M"));
+        }
+        _ => panic!("Expected ImageTooLarge error for excessive dimensions"),
+    }
+}
+
+#[test]
+fn test_image_size_limits_1gb() {
+    let mut header_buf = [0u8; PWG_HEADER_SIZE];
+    
+    // 测试1GB大小限制
+    // 设置一个会产生>1GB图像的尺寸（20000x20000x8bpp = 3.2GB）
+    let width_bytes = (20000u32).to_be_bytes();
+    let height_bytes = (20000u32).to_be_bytes();
+    
+    header_buf[372..376].copy_from_slice(&width_bytes);   // Width
+    header_buf[376..380].copy_from_slice(&height_bytes);  // Height
+    header_buf[388..392].copy_from_slice(&(8u32).to_be_bytes());  // BitsPerPixel
+    header_buf[420..424].copy_from_slice(&(1u32).to_be_bytes());   // NumColors
+    
+    let header = PageHeader::from_buf(&header_buf).unwrap();
+    
+    // image_size_bytes应该返回1GB大小限制错误
+    match header.image_size_bytes() {
+        Err(StreamError::ImageTooLarge { description, .. }) => {
+            // 可能触发256M像素限制而不是1GB大小限制，都是合理的
+            assert!(description.contains("1GB") || description.contains("256M"));
+        }
+        other => panic!("Expected ImageTooLarge error for size limit, got: {:?}", other),
+    }
+}
+
+#[test]
+fn test_valid_small_image() {
+    let mut header_buf = [0u8; PWG_HEADER_SIZE];
+    
+    // 测试合理的小图像应该通过验证
+    let width_bytes = (100u32).to_be_bytes();
+    let height_bytes = (100u32).to_be_bytes();
+    
+    header_buf[372..376].copy_from_slice(&width_bytes);   // Width
+    header_buf[376..380].copy_from_slice(&height_bytes);  // Height  
+    header_buf[388..392].copy_from_slice(&(24u32).to_be_bytes());  // BitsPerPixel
+    header_buf[420..424].copy_from_slice(&(3u32).to_be_bytes());   // NumColors
+    
+    let header = PageHeader::from_buf(&header_buf).unwrap();
+    
+    // 这些调用应该成功
+    assert!(header.bytes_per_line().is_ok());
+    assert!(header.image_size_bytes().is_ok());
+    
+    let size = header.image_size_bytes().unwrap();
+    assert_eq!(size, 100 * 100 * 3); // 100x100x3通道 = 30,000字节
+}
+
 /// Top-level structure over a reader that returns decoded pages
 pub struct PWGReader<R: Read> {
     reader: R,
@@ -1423,7 +813,7 @@ impl<R: Read> PWGReader<R> {
         }
 
         Ok(PWGReader {
-               reader: reader,
+               reader,
                header_buf: [0; PWG_HEADER_SIZE],
                page_read: false,
            })
@@ -1456,7 +846,7 @@ impl<R: Read> PWGReader<R> {
         let mut header_bytes = 0;
         while header_bytes < self.header_buf.len() {
             match self.reader.read(&mut self.header_buf[header_bytes..]) {
-                Ok(len) if len == 0 => {
+                Ok(0) => {
                     if header_bytes == 0 {
                         // Reached the end at the start of the next header, so
                         // there aren't any more pages.

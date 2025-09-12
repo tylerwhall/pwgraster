@@ -2,13 +2,96 @@ extern crate png;
 extern crate pwgraster;
 
 use std::io::{BufReader, BufWriter};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::fmt;
+use std::error::Error as StdError;
+use clap::Parser;
 
 use pwgraster::{write_pwg_page_with_stats, EncodeParams, CompressionMode, HeaderTemplate};
 
+/// PNG到PWG格式转换工具
+/// 
+/// 将PNG图像转换为PWG（Printer Working Group）栅格格式
+#[derive(Parser, Debug)]
+#[command(author, version, about, long_about = None)]
+struct Args {
+    /// 输入PNG文件路径
+    #[arg(value_name = "INPUT")]
+    input: String,
+    
+    /// 模板PWG文件（可选，用于复制头部设置）
+    #[arg(value_name = "TEMPLATE")]
+    template: Option<String>,
+    
+    /// 输出文件路径（默认与输入文件同名，扩展名为.pwg）
+    #[arg(short, long, value_name = "OUTPUT")]
+    output: Option<String>,
+    
+    /// 静默模式（不输出任何信息）
+    #[arg(short, long)]
+    quiet: bool,
+    
+    /// 详细输出模式
+    #[arg(short, long)]
+    verbose: bool,
+    
+    /// 强制覆盖已存在的输出文件
+    #[arg(short, long)]
+    force: bool,
+    
+    /// 设置DPI（默认300）
+    #[arg(long, default_value = "300")]
+    dpi: u32,
+}
+
+#[derive(Debug)]
+enum Png2PwgError {
+    IoError(std::io::Error),
+    PngError(png::DecodingError),
+    PwgError(pwgraster::StreamError),
+    UnsupportedFormat(String),
+    MissingPalette,
+    OutputExists(String),
+}
+
+impl fmt::Display for Png2PwgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Png2PwgError::IoError(e) => write!(f, "文件操作错误: {}", e),
+            Png2PwgError::PngError(e) => write!(f, "PNG解码错误: {}", e),
+            Png2PwgError::PwgError(e) => write!(f, "PWG编码错误: {:?}", e),
+            Png2PwgError::UnsupportedFormat(msg) => write!(f, "不支持的格式: {}", msg),
+            Png2PwgError::MissingPalette => write!(f, "索引色PNG缺少调色板"),
+            Png2PwgError::OutputExists(path) => write!(f, "输出文件已存在: {} (使用 --force 覆盖)", path),
+        }
+    }
+}
+
+impl StdError for Png2PwgError {}
+
+impl From<std::io::Error> for Png2PwgError {
+    fn from(e: std::io::Error) -> Self {
+        Png2PwgError::IoError(e)
+    }
+}
+
+impl From<png::DecodingError> for Png2PwgError {
+    fn from(e: png::DecodingError) -> Self {
+        Png2PwgError::PngError(e)
+    }
+}
+
+impl From<pwgraster::StreamError> for Png2PwgError {
+    fn from(e: pwgraster::StreamError) -> Self {
+        Png2PwgError::PwgError(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, Png2PwgError>;
+
 fn expand_gray_subbyte_to_u8(src: &[u8], width: usize, height: usize, bits: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(width * height);
-    let in_row_bytes = (width * bits as usize + 7) / 8;
+    let in_row_bytes = (width * bits as usize).div_ceil(8);
     let maxv = (1u16 << bits) - 1;
     for y in 0..height {
         let row = &src[y * in_row_bytes..(y + 1) * in_row_bytes];
@@ -68,7 +151,7 @@ fn strip_alpha_16(src: &[u8], channels: usize) -> Vec<u8> {
 
 fn expand_indices_subbyte_to_u8(src: &[u8], width: usize, height: usize, bits: u8) -> Vec<u8> {
     let mut out = Vec::with_capacity(width * height);
-    let in_row_bytes = (width * bits as usize + 7) / 8;
+    let in_row_bytes = (width * bits as usize).div_ceil(8);
     for y in 0..height {
         let row = &src[y * in_row_bytes..(y + 1) * in_row_bytes];
         let mut bit_pos = 0usize;
@@ -86,49 +169,42 @@ fn expand_indices_subbyte_to_u8(src: &[u8], width: usize, height: usize, bits: u
     out
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() < 2 {
-        eprintln!("Usage: {} <input.png> [template.pwg]", args[0]);
-        eprintln!("  input.png    - PNG file to convert");
-        eprintln!("  template.pwg - Optional PWG file to copy header settings from");
-        std::process::exit(1);
-    }
-    
-    let f = &args[1];
-    let template_file = args.get(2);
-    
+fn process_png_to_pwg(args: &Args) -> Result<()> {
     // Load template header if provided
-    let header_template = if let Some(template_path) = template_file {
-        println!("Loading header template from: {}", template_path);
+    let header_template = if let Some(template_path) = &args.template {
+        if args.verbose {
+            println!("Loading header template from: {}", template_path);
+        }
         match HeaderTemplate::from_file(template_path) {
             Ok(template) => {
-                println!("  ✅ Template header loaded successfully");
+                if args.verbose {
+                    println!("  ✅ Template header loaded successfully");
+                }
                 Some(template)
             },
             Err(e) => {
-                eprintln!("  ❌ Failed to load template header: {:?}", e);
-                eprintln!("  Continuing without template...");
+                if !args.quiet {
+                    eprintln!("  ⚠️ Failed to load template header: {:?}", e);
+                    eprintln!("  Continuing without template...");
+                }
                 None
             }
         }
     } else {
         None
     };
-    
-    let _outpath = Path::new(&f).with_extension("pwg");
 
-    let infile = std::fs::File::open(&f).expect("Failed to open input");
+    let infile = std::fs::File::open(&args.input)?;
     let infile = BufReader::new(infile);
 
     let decoder = png::Decoder::new(infile);
-    let (info, mut reader) = decoder.read_info().expect("PNG read_info failed");
+    let (info, mut reader) = decoder.read_info()?;
 
-    let width = info.width as u32;
-    let height = info.height as u32;
+    let width = info.width;
+    let height = info.height;
 
     let mut buf = vec![0u8; info.buffer_size()];
-    reader.next_frame(&mut buf).expect("PNG decode failed");
+    reader.next_frame(&mut buf)?;
 
     // Determine effective output color type and bit depth from info
     let (pixels, num_colors, color_space, bits_per_color) = match (info.color_type, info.bit_depth) {
@@ -150,36 +226,77 @@ fn main() {
         (png::ColorType::RGBA, png::BitDepth::Eight) => (strip_alpha_8(&buf, 4), 3u32, 19u32, 8u32),
         (png::ColorType::RGBA, png::BitDepth::Sixteen) => (strip_alpha_16(&buf, 4), 3u32, 19u32, 16u32),
         (png::ColorType::Indexed, png::BitDepth::Eight) => {
-            let palette = reader.info().palette.as_ref().expect("Indexed PNG without palette");
+            let palette = reader.info().palette.as_ref()
+                .ok_or(Png2PwgError::MissingPalette)?;
             let mut out = Vec::with_capacity((width * height * 3) as usize);
             for idx in buf.iter() {
                 let i = *idx as usize * 3;
-                out.extend_from_slice(&palette[i..i + 3]);
+                if i + 3 <= palette.len() {
+                    out.extend_from_slice(&palette[i..i + 3]);
+                } else {
+                    return Err(Png2PwgError::UnsupportedFormat(
+                        format!("调色板索引越界: {}", idx)
+                    ));
+                }
             }
             (out, 3u32, 19u32, 8u32)
         }
         (png::ColorType::Indexed, png::BitDepth::Four) => {
             let indices = expand_indices_subbyte_to_u8(&buf, width as usize, height as usize, 4);
-            let palette = reader.info().palette.as_ref().expect("Indexed PNG without palette");
+            let palette = reader.info().palette.as_ref()
+                .ok_or(Png2PwgError::MissingPalette)?;
             let mut out = Vec::with_capacity(indices.len() * 3);
-            for idx in indices { let i = idx as usize * 3; out.extend_from_slice(&palette[i..i+3]); }
+            for idx in indices {
+                let i = idx as usize * 3;
+                if i + 3 <= palette.len() {
+                    out.extend_from_slice(&palette[i..i+3]);
+                } else {
+                    return Err(Png2PwgError::UnsupportedFormat(
+                        format!("调色板索引越界: {}", idx)
+                    ));
+                }
+            }
             (out, 3u32, 19u32, 8u32)
         }
         (png::ColorType::Indexed, png::BitDepth::Two) => {
             let indices = expand_indices_subbyte_to_u8(&buf, width as usize, height as usize, 2);
-            let palette = reader.info().palette.as_ref().expect("Indexed PNG without palette");
+            let palette = reader.info().palette.as_ref()
+                .ok_or(Png2PwgError::MissingPalette)?;
             let mut out = Vec::with_capacity(indices.len() * 3);
-            for idx in indices { let i = idx as usize * 3; out.extend_from_slice(&palette[i..i+3]); }
+            for idx in indices {
+                let i = idx as usize * 3;
+                if i + 3 <= palette.len() {
+                    out.extend_from_slice(&palette[i..i+3]);
+                } else {
+                    return Err(Png2PwgError::UnsupportedFormat(
+                        format!("调色板索引越界: {}", idx)
+                    ));
+                }
+            }
             (out, 3u32, 19u32, 8u32)
         }
         (png::ColorType::Indexed, png::BitDepth::One) => {
             let indices = expand_indices_subbyte_to_u8(&buf, width as usize, height as usize, 1);
-            let palette = reader.info().palette.as_ref().expect("Indexed PNG without palette");
+            let palette = reader.info().palette.as_ref()
+                .ok_or(Png2PwgError::MissingPalette)?;
             let mut out = Vec::with_capacity(indices.len() * 3);
-            for idx in indices { let i = idx as usize * 3; out.extend_from_slice(&palette[i..i+3]); }
+            for idx in indices {
+                let i = idx as usize * 3;
+                if i + 3 <= palette.len() {
+                    out.extend_from_slice(&palette[i..i+3]);
+                } else {
+                    return Err(Png2PwgError::UnsupportedFormat(
+                        format!("调色板索引越界: {}", idx)
+                    ));
+                }
+            }
             (out, 3u32, 19u32, 8u32)
         }
-        (ct, bd) => panic!("Unsupported color type/bit depth: {:?} {:?}", ct, bd),
+        (ct, bd) => {
+            return Err(Png2PwgError::UnsupportedFormat(
+                format!("颜色类型/位深组合: {:?} {:?}", ct, bd)
+            ));
+        }
     };
 
     let params = EncodeParams {
@@ -188,70 +305,136 @@ fn main() {
         bits_per_color,
         num_colors,
         color_space,
-        hw_res_dpi_x: 300,
-        hw_res_dpi_y: 300,
+        hw_res_dpi_x: args.dpi,
+        hw_res_dpi_y: args.dpi,
         total_page_count: 1,
         header_template: header_template.clone(),
     };
 
     // Generate standard PWG and CUPS optimized version
-    println!("\n📊 PWG压缩对比分析");
-    println!("输入文件: {}", f);
-    if template_file.is_some() {
-        println!("模板文件: {}", template_file.unwrap());
+    if !args.quiet {
+        println!("\n📊 PWG压缩对比分析");
+        println!("输入文件: {}", args.input);
+        if let Some(template) = &args.template {
+            println!("模板文件: {}", template);
+        }
+        println!("图像尺寸: {}x{} 像素", width, height);
+        println!("颜色空间: {}", color_space);
+        println!("DPI设置: {}", args.dpi);
+        println!("原始大小: {} 字节\n", pixels.len());
     }
-    println!("图像尺寸: {}x{} 像素", width, height);
-    println!("颜色空间: {}", color_space);
-    println!("原始大小: {} 字节\n", pixels.len());
     
     // Standard PWG (with line repeat)
-    let outpath_std = Path::new(&f).with_extension("pwg");
-    println!("生成标准PWG: {:?}", outpath_std);
-    let outfile_std = std::fs::File::create(&outpath_std).expect("Failed to create standard PWG");
-    let mut outfile_std = BufWriter::new(outfile_std);
-    let stats_std = write_pwg_page_with_stats(&mut outfile_std, &params, &pixels, true, CompressionMode::StandardPWG)
-        .expect("Failed to write standard PWG");
-    
-    println!("  压缩后大小: {} 字节", stats_std.compressed_size);
-    println!("  压缩率: {:.1}%", stats_std.compression_ratio());
-    println!("  唯一行数: {}/{}", stats_std.unique_lines, stats_std.total_lines);
-    println!("  重复行数: {} ({:.1}%)\n", stats_std.repeated_lines, stats_std.repeat_ratio());
-    
-    // CUPS optimized PWG (with 0x80 end-of-line)
-    let outpath_cups = Path::new(&f).with_extension("cups.pwg");
-    println!("生成CUPS优化PWG: {:?}", outpath_cups);
-    let outfile_cups = std::fs::File::create(&outpath_cups).expect("Failed to create CUPS PWG");
-    let mut outfile_cups = BufWriter::new(outfile_cups);
-    let stats_cups = write_pwg_page_with_stats(&mut outfile_cups, &params, &pixels, true, CompressionMode::CupsOptimized)
-        .expect("Failed to write CUPS PWG");
-    
-    println!("  压缩后大小: {} 字节", stats_cups.compressed_size);
-    println!("  压缩率: {:.1}%", stats_cups.compression_ratio());
-    println!("  唯一行数: {}/{}", stats_cups.unique_lines, stats_cups.total_lines);
-    println!("  重复行数: {} ({:.1}%)\n", stats_cups.repeated_lines, stats_cups.repeat_ratio());
-    
-    // Comparison
-    let size_diff = stats_std.compressed_size as i32 - stats_cups.compressed_size as i32;
-    let size_diff_pct = if stats_std.compressed_size > 0 {
-        (size_diff as f32 / stats_std.compressed_size as f32) * 100.0
+    let outpath_std = if let Some(output) = &args.output {
+        PathBuf::from(output)
     } else {
-        0.0
+        Path::new(&args.input).with_extension("pwg")
     };
     
-    println!("\n📈 压缩效果对比:");
-    if size_diff > 0 {
-        println!("  CUPS优化节省: {} 字节 ({:.1}%)", size_diff, size_diff_pct);
-        println!("  ✅ 0x80行尾优化有效，适合有空白边缘的图像");
-    } else if size_diff < 0 {
-        println!("  CUPS优化增加: {} 字节", -size_diff);
-        println!("  ℹ️ 该图像不适合0x80优化（无明显空白边缘）");
-    } else {
-        println!("  两种压缩方式大小相同");
+    // 检查文件是否存在
+    if !args.force && outpath_std.exists() {
+        return Err(Png2PwgError::OutputExists(outpath_std.display().to_string()));
     }
     
-    println!("\n💡 说明:");
-    println!("  - 标准PWG：完全符合PWG Raster规范");
-    println!("  - CUPS优化：使用0x80清除行尾空白，兼容性可能受限");
+    if !args.quiet {
+        println!("生成标准PWG: {:?}", outpath_std);
+    }
+    let outfile_std = std::fs::File::create(&outpath_std)?;
+    let mut outfile_std = BufWriter::new(outfile_std);
+    let stats_std = write_pwg_page_with_stats(&mut outfile_std, &params, &pixels, true, CompressionMode::StandardPWG)?;
+    
+    if args.verbose {
+        println!("  压缩后大小: {} 字节", stats_std.compressed_size);
+        println!("  压缩率: {:.1}%", stats_std.compression_ratio());
+        println!("  唯一行数: {}/{}", stats_std.unique_lines, stats_std.total_lines);
+        println!("  重复行数: {} ({:.1}%)\n", stats_std.repeated_lines, stats_std.repeat_ratio());
+    }
+    
+    // CUPS optimized PWG (with 0x80 end-of-line)
+    let outpath_cups = Path::new(&args.input).with_extension("cups.pwg");
+    
+    if !args.force && outpath_cups.exists() {
+        return Err(Png2PwgError::OutputExists(outpath_cups.display().to_string()));
+    }
+    
+    if !args.quiet {
+        println!("生成CUPS优化PWG: {:?}", outpath_cups);
+    }
+    let outfile_cups = std::fs::File::create(&outpath_cups)?;
+    let mut outfile_cups = BufWriter::new(outfile_cups);
+    let stats_cups = write_pwg_page_with_stats(&mut outfile_cups, &params, &pixels, true, CompressionMode::CupsOptimized)?;
+    
+    if args.verbose {
+        println!("  压缩后大小: {} 字节", stats_cups.compressed_size);
+        println!("  压缩率: {:.1}%", stats_cups.compression_ratio());
+        println!("  唯一行数: {}/{}", stats_cups.unique_lines, stats_cups.total_lines);
+        println!("  重复行数: {} ({:.1}%)\n", stats_cups.repeated_lines, stats_cups.repeat_ratio());
+    }
+    
+    // Comparison
+    if !args.quiet {
+        let size_diff = stats_std.compressed_size as i32 - stats_cups.compressed_size as i32;
+        let size_diff_pct = if stats_std.compressed_size > 0 {
+            (size_diff as f32 / stats_std.compressed_size as f32) * 100.0
+        } else {
+            0.0
+        };
+        
+        println!("\n📈 压缩效果对比:");
+        if size_diff > 0 {
+            println!("  CUPS优化节省: {} 字节 ({:.1}%)", size_diff, size_diff_pct);
+            println!("  ✅ 0x80行尾优化有效，适合有空白边缘的图像");
+        } else if size_diff < 0 {
+            println!("  CUPS优化增加: {} 字节", -size_diff);
+            println!("  ℹ️ 该图像不适合0x80优化（无明显空白边缘）");
+        } else {
+            println!("  两种压缩方式大小相同");
+        }
+        
+        if args.verbose {
+            println!("\n💡 说明:");
+            println!("  - 标准PWG：完全符合PWG Raster规范");
+            println!("  - CUPS优化：使用0x80清除行尾空白，兼容性可能受限");
+        }
+    }
+    
+    Ok(())
 }
 
-
+fn main() {
+    let args = Args::parse();
+    
+    if let Err(e) = process_png_to_pwg(&args) {
+        if !args.quiet {
+            eprintln!("\n❌ 转换失败: {}", e);
+            
+            // 提供有用的建议
+            match e {
+                Png2PwgError::IoError(ref io_err) => {
+                    match io_err.kind() {
+                        std::io::ErrorKind::NotFound => {
+                            eprintln!("💡 建议: 请检查文件路径是否正确");
+                        }
+                        std::io::ErrorKind::PermissionDenied => {
+                            eprintln!("💡 建议: 请检查文件权限");
+                        }
+                        _ => {}
+                    }
+                }
+                Png2PwgError::UnsupportedFormat(_) => {
+                    eprintln!("💡 建议: 目前支持的格式包括:");
+                    eprintln!("  - 灰度图 (1/2/4/8/16位)");
+                    eprintln!("  - RGB图 (8/16位)");
+                    eprintln!("  - 索引色图 (1/2/4/8位)");
+                    eprintln!("  - 带Alpha通道的图像会自动去除透明通道");
+                }
+                Png2PwgError::OutputExists(_) => {
+                    eprintln!("💡 建议: 使用 --force 参数覆盖已存在的文件");
+                }
+                _ => {}
+            }
+        }
+        
+        std::process::exit(1);
+    }
+}

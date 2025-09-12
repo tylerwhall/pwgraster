@@ -92,6 +92,10 @@ impl fmt::Display for CliError {
                         write!(f, "❌ 不支持的每像素位数")?;
                         write!(f, "\n💡 当前仅支持特定的位深格式")
                     },
+                    ImageTooLarge { width, height, description } => {
+                        write!(f, "❌ 图像尺寸过大 ({}x{}): {}", width, height, description)?;
+                        write!(f, "\n💡 图像尺寸超出安全限制，以防止内存溢出或过度消耗系统资源")
+                    },
                 }
             },
             CliError::InvalidPwgHeader(msg) => {

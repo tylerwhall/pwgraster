@@ -4,7 +4,7 @@
 //! 格式验证、图像解码和PNG编码等核心功能。
 
 use std::io::{BufReader, Cursor, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use pwgraster::{PWG_HEADER_SIZE, PWG_SYNC_WORD, PageHeader};
 use super::cli::Args;
 use super::error::{CliError, CliResult};
@@ -28,7 +28,7 @@ pub struct ImageInfo {
 pub trait ProgressReporter {
     fn report_image_info(&self, info: &ImageInfo);
     fn report_step(&self, message: &str);
-    fn report_completion(&self, output_path: &PathBuf);
+    fn report_completion(&self, output_path: &Path);
 }
 
 /// 标准进度报告器
@@ -65,7 +65,7 @@ impl ProgressReporter for StandardReporter {
         }
     }
     
-    fn report_completion(&self, output_path: &PathBuf) {
+    fn report_completion(&self, output_path: &Path) {
         if !self.quiet {
             println!("✅ 转换完成: {:?}", output_path);
         }
@@ -133,8 +133,7 @@ pub fn pwg_to_png(args: Args) -> CliResult<()> {
     let header = PageHeader::from_buf(&header_buf)
         .ok_or_else(|| CliError::InvalidPwgHeader("无法解析PWG头部".to_string()))?;
     
-    header.validate()
-        .map_err(|e| CliError::InvalidPwgHeader(format!("头部验证失败: {:?}", e)))?;
+    header.validate()?;
     
     // 如果启用dump，输出头部信息
     if let Some(dump_path) = determine_dump_path(&args) {
@@ -186,17 +185,17 @@ fn dump_header_info(
     raw_header: &[u8],
 ) -> CliResult<()> {
     let file = std::fs::File::create(dump_path)
-        .map_err(|e| CliError::DumpFailed(e))?;
+        .map_err(CliError::DumpFailed)?;
     let mut writer = DumpWriter::new(file);
     
     writer.write_header_info(input_file)
-        .map_err(|e| CliError::DumpFailed(e))?;
+        .map_err(CliError::DumpFailed)?;
     
     writer.write_sync(sync)
-        .map_err(|e| CliError::DumpFailed(e))?;
+        .map_err(CliError::DumpFailed)?;
     
     writer.write_header(header, raw_header)
-        .map_err(|e| CliError::DumpFailed(e))?;
+        .map_err(CliError::DumpFailed)?;
     
     Ok(())
 }
@@ -204,17 +203,19 @@ fn dump_header_info(
 
 /// 提取图像信息
 fn extract_image_info(header: &PageHeader) -> CliResult<ImageInfo> {
+    use pwgraster::StreamError;
+    
     Ok(ImageInfo {
         width: header.Width()
-            .map_err(|e| CliError::InvalidPwgHeader(format!("无效的宽度: {:?}", e)))?,
+            .map_err(StreamError::HeaderError)?,
         height: header.Height()
-            .map_err(|e| CliError::InvalidPwgHeader(format!("无效的高度: {:?}", e)))?,
+            .map_err(StreamError::HeaderError)?,
         colors: header.NumColors()
-            .map_err(|e| CliError::InvalidPwgHeader(format!("无效的颜色数: {:?}", e)))?,
+            .map_err(StreamError::HeaderError)?,
         bits_per_pixel: header.BitsPerPixel()
-            .map_err(|e| CliError::InvalidPwgHeader(format!("无效的每像素位数: {:?}", e)))?,
+            .map_err(StreamError::HeaderError)?,
         bits_per_color: header.BitsPerColor()
-            .map_err(|e| CliError::InvalidPwgHeader(format!("无效的每颜色位数: {:?}", e)))?,
+            .map_err(StreamError::HeaderError)?,
     })
 }
 
@@ -226,8 +227,7 @@ fn convert_image_data_from_reader<R: Read>(
     reporter: &dyn ProgressReporter,
 ) -> CliResult<Vec<u8>> {
     // 准备输出缓冲区
-    let image_size = header.image_size_bytes()
-        .map_err(|e| CliError::InvalidPwgHeader(format!("无法计算图像大小: {:?}", e)))?;
+    let image_size = header.image_size_bytes()?;
     let buffer = Vec::with_capacity(image_size);
     let mut cursor = Cursor::new(buffer);
     

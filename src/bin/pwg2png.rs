@@ -1,7 +1,7 @@
-mod pwg2png_lib;
+mod common;
 
-use pwg2png_lib::cli::Args;
-use pwg2png_lib::convert;
+use common::cli::Args;
+use common::convert;
 use clap::Parser;
 
 
