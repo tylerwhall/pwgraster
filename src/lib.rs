@@ -35,6 +35,7 @@ pub mod error;
 pub mod codec;
 pub mod format_detector;
 pub mod streaming;
+pub mod config;
 // types模块稍后会从内嵌改为独立文件
 
 use std::io::{self, Read, Write};
@@ -480,6 +481,18 @@ pub struct EncodeParams {
     pub total_page_count: u32,
     /// Optional header template to copy settings from
     pub header_template: Option<HeaderTemplate>,
+
+    // 新增元数据字段
+    /// 纸张类型 (如 "stationery", "photographic", "transparency")
+    pub media_type: Option<String>,
+    /// 纸张规格名称 (如 "na_letter_8.5x11in", "iso_a4_210x297mm")
+    pub page_size_name: Option<String>,
+    /// 纸张颜色 (如 "white", "ivory")
+    pub media_color: Option<String>,
+    /// 打印内容优化 (如 "auto", "photo", "graphics", "text")
+    pub print_content_optimize: Option<String>,
+    /// 自定义物理页面尺寸（PostScript 点：宽度，高度）
+    pub page_size_override: Option<(u32, u32)>,
 }
 
 impl EncodeParams {
@@ -575,7 +588,54 @@ fn write_header<W: Write>(writer: &mut W, params: &EncodeParams) -> Result<(), S
     BigEndian::write_u32(&mut buf[472..476], params.width);
     BigEndian::write_u32(&mut buf[476..480], params.height);
 
+    // 新增元数据字段写入
+    // MediaColor @ offset 64-127
+    if let Some(ref color) = params.media_color {
+        write_cstring(&mut buf[64..128], color);
+    }
+
+    // MediaType @ offset 128-191
+    if let Some(ref media_type) = params.media_type {
+        write_cstring(&mut buf[128..192], media_type);
+    }
+
+    // PrintContentOptimize @ offset 192-255
+    if let Some(ref optimize) = params.print_content_optimize {
+        write_cstring(&mut buf[192..256], optimize);
+    }
+
+    // PageSize @ offset 352-359 (计算或使用覆盖值)
+    let (page_width_pts, page_height_pts) = if let Some((w, h)) = params.page_size_override {
+        (w, h)
+    } else {
+        // 自动计算: (pixels * 72) / DPI
+        let w = (params.width as u64 * 72 / params.hw_res_dpi_x as u64) as u32;
+        let h = (params.height as u64 * 72 / params.hw_res_dpi_y as u64) as u32;
+        (w, h)
+    };
+    BigEndian::write_u32(&mut buf[352..356], page_width_pts);
+    BigEndian::write_u32(&mut buf[356..360], page_height_pts);
+
+    // PageSizeName @ offset 1732-1795
+    if let Some(ref name) = params.page_size_name {
+        write_cstring(&mut buf[1732..1796], name);
+    }
+
     writer.write_all(&buf[..]).map_err(StreamError::from)
+}
+
+/// 安全地写入C字符串到缓冲区
+fn write_cstring(buf: &mut [u8], s: &str) {
+    let bytes = s.as_bytes();
+    let len = bytes.len().min(buf.len() - 1);  // 保留空间给null terminator
+    if len > 0 {
+        buf[..len].copy_from_slice(&bytes[..len]);
+    }
+    buf[len] = 0;  // null terminator
+    // 清零剩余部分
+    for i in (len + 1)..buf.len() {
+        buf[i] = 0;
+    }
 }
 
 

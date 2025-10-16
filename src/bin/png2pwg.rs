@@ -8,9 +8,10 @@ use std::error::Error as StdError;
 use clap::Parser;
 
 use pwgraster::{write_pwg_page_with_stats, EncodeParams, CompressionMode, HeaderTemplate};
+use pwgraster::config::PwgConfig;
 
 /// PNG到PWG格式转换工具
-/// 
+///
 /// 将PNG图像转换为PWG（Printer Working Group）栅格格式
 #[derive(Parser, Debug)]
 #[command(author, version, about, long_about = None)]
@@ -18,30 +19,58 @@ struct Args {
     /// 输入PNG文件路径
     #[arg(value_name = "INPUT")]
     input: String,
-    
+
     /// 模板PWG文件（可选，用于复制头部设置）
     #[arg(value_name = "TEMPLATE")]
     template: Option<String>,
-    
+
     /// 输出文件路径（默认与输入文件同名，扩展名为.pwg）
     #[arg(short, long, value_name = "OUTPUT")]
     output: Option<String>,
-    
+
     /// 静默模式（不输出任何信息）
     #[arg(short, long)]
     quiet: bool,
-    
+
     /// 详细输出模式
     #[arg(short, long)]
     verbose: bool,
-    
+
     /// 强制覆盖已存在的输出文件
     #[arg(short, long)]
     force: bool,
-    
-    /// 设置DPI（默认300）
-    #[arg(long, default_value = "300")]
-    dpi: u32,
+
+    /// 设置DPI（默认300，覆盖配置文件，同时设置X和Y方向）
+    #[arg(long)]
+    dpi: Option<u32>,
+
+    /// 设置X方向（水平）DPI（覆盖配置文件和dpi参数）
+    #[arg(long)]
+    dpi_x: Option<u32>,
+
+    /// 设置Y方向（垂直）DPI（覆盖配置文件和dpi参数）
+    #[arg(long)]
+    dpi_y: Option<u32>,
+
+    /// JSON配置文件路径
+    #[arg(short = 'c', long = "config", value_name = "CONFIG")]
+    config: Option<String>,
+
+    /// 纸张类型（覆盖配置文件）
+    #[arg(long, value_name = "TYPE")]
+    media_type: Option<String>,
+
+    /// 纸张规格名称（覆盖配置文件）
+    #[arg(long, value_name = "NAME")]
+    page_size_name: Option<String>,
+
+    /// 纸张颜色（覆盖配置文件）
+    #[arg(long, value_name = "COLOR")]
+    media_color: Option<String>,
+
+    /// 打印内容优化（覆盖配置文件）
+    #[arg(long, value_name = "OPTIMIZE")]
+    print_content_optimize: Option<String>,
 }
 
 #[derive(Debug)]
@@ -170,6 +199,41 @@ fn expand_indices_subbyte_to_u8(src: &[u8], width: usize, height: usize, bits: u
 }
 
 fn process_png_to_pwg(args: &Args) -> Result<()> {
+    // Load configuration from file or use defaults
+    let config = if let Some(config_path) = &args.config {
+        if args.verbose {
+            println!("Loading configuration from: {}", config_path);
+        }
+        match PwgConfig::from_file(config_path) {
+            Ok(cfg) => {
+                if args.verbose {
+                    println!("  ✅ Configuration loaded successfully");
+                }
+                cfg
+            },
+            Err(e) => {
+                if !args.quiet {
+                    eprintln!("  ⚠️ Failed to load configuration: {}", e);
+                    eprintln!("  Using default configuration...");
+                }
+                PwgConfig::default()
+            }
+        }
+    } else {
+        PwgConfig::default()
+    };
+
+    // 命令行参数覆盖配置文件
+    // DPI优先级: dpi_x/dpi_y > dpi > config.dpi_x/dpi_y > config.dpi
+    let dpi_x = args.dpi_x.unwrap_or_else(|| args.dpi.unwrap_or(config.get_dpi_x()));
+    let dpi_y = args.dpi_y.unwrap_or_else(|| args.dpi.unwrap_or(config.get_dpi_y()));
+
+    let media_type = args.media_type.clone().or(config.media_type);
+    let page_size_name = args.page_size_name.clone().or(config.page_size_name);
+    let media_color = args.media_color.clone().or(config.media_color);
+    let print_content_optimize = args.print_content_optimize.clone().or(config.print_content_optimize);
+    let page_size_override = config.page_size_override.map(|o| (o.width_points, o.height_points));
+
     // Load template header if provided
     let header_template = if let Some(template_path) = &args.template {
         if args.verbose {
@@ -305,10 +369,15 @@ fn process_png_to_pwg(args: &Args) -> Result<()> {
         bits_per_color,
         num_colors,
         color_space,
-        hw_res_dpi_x: args.dpi,
-        hw_res_dpi_y: args.dpi,
+        hw_res_dpi_x: dpi_x,
+        hw_res_dpi_y: dpi_y,
         total_page_count: 1,
         header_template: header_template.clone(),
+        media_type,
+        page_size_name,
+        media_color,
+        print_content_optimize,
+        page_size_override,
     };
 
     // Generate standard PWG and CUPS optimized version
@@ -318,9 +387,22 @@ fn process_png_to_pwg(args: &Args) -> Result<()> {
         if let Some(template) = &args.template {
             println!("模板文件: {}", template);
         }
+        if let Some(config_path) = &args.config {
+            println!("配置文件: {}", config_path);
+        }
         println!("图像尺寸: {}x{} 像素", width, height);
         println!("颜色空间: {}", color_space);
-        println!("DPI设置: {}", args.dpi);
+        if dpi_x == dpi_y {
+            println!("DPI设置: {}", dpi_x);
+        } else {
+            println!("DPI设置: {}x{} (水平x垂直)", dpi_x, dpi_y);
+        }
+        if let Some(ref mt) = params.media_type {
+            println!("纸张类型: {}", mt);
+        }
+        if let Some(ref name) = params.page_size_name {
+            println!("纸张规格: {}", name);
+        }
         println!("原始大小: {} 字节\n", pixels.len());
     }
     

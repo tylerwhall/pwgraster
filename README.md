@@ -8,16 +8,64 @@ Decoding of Printer Working Group Candidate Standard 5102.4-2012 raster images.
 
 ## Build
 
-```
+### 标准编译
+
+#### Debug 版本（开发调试）
+
+```bash
 cargo build --features png
 ```
 
-Bash编译需要使用下面的形式：
+生成位置：`target/debug/`
+
+#### Release 版本（生产使用，推荐）
+
+```bash
+cargo build --release --features png
 ```
-Bash(export PATH="/c/Program Files/Microsoft Visual
-      Studio/2022/Enterprise/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
-      && cargo build --bin png2pwg --features p…)
+
+生成位置：`target/release/`
+
+**Release vs Debug**：
+- **Debug**: 编译快，包含调试信息，未优化，文件较大
+- **Release**: 编译慢，优化性能，体积更小，运行速度快 **（推荐生产使用）**
+
+### Windows Git Bash 编译
+
+Windows下使用Git Bash需要设置正确的MSVC链接器路径：
+
+```bash
+# 设置PATH（一次性，在当前shell会话有效）
+export PATH="/c/Program Files/Microsoft Visual Studio/2022/Enterprise/VC/Tools/MSVC/14.44.35207/bin/Hostx64/x64:$PATH"
+
+# Debug版本（开发调试）
+cargo build --features png
+
+# Release版本（生产使用，推荐）
+cargo build --release --features png
+
+# 只编译特定工具（Release版本）
+cargo build --release --bin png2pwg --features png  # PNG转PWG工具
+cargo build --release --bin pwg2png --features png  # PWG转PNG工具
 ```
+
+**验证编译结果**：
+
+```bash
+# Debug版本
+ls -lh target/debug/*.exe
+./target/debug/png2pwg.exe --help
+
+# Release版本（推荐）
+ls -lh target/release/*.exe
+./target/release/png2pwg.exe --help
+./target/release/pwg2png.exe --help
+```
+
+**注意**：
+- MSVC版本号（`14.44.35207`）可能因Visual Studio版本而异
+- Release版本性能更优，文件更小，**推荐生产环境使用**
+- Debug版本包含调试信息，适合开发调试
 
 ## Usage
 
@@ -46,11 +94,87 @@ pwg2png <input.pwg> --quiet
 ### PNG 转 PWG
 
 ```bash
-# 基本转换
+# 基本转换（默认300 DPI）
 png2pwg <input.png>
+
+# 使用配置文件
+png2pwg <input.png> --config examples/letter-300dpi.json
+
+# 命令行参数覆盖配置文件
+png2pwg <input.png> --config examples/a4-600dpi.json --dpi 1200
+
+# 指定纸张类型和规格
+png2pwg <input.png> --dpi 600 --media-type photographic --page-size-name na_letter_8.5x11in
+
+# 非对称DPI（不同的水平和垂直分辨率）
+png2pwg <input.png> --dpi-x 4800 --dpi-y 1200
+
+# 使用非对称DPI配置文件
+png2pwg <input.png> --config examples/a4-4800x1200.json
+
+# 指定输出文件
+png2pwg <input.png> --output <output.pwg>
+
+# 强制覆盖已存在的文件
+png2pwg <input.png> --force
+
+# 使用PWG模板文件（复制头部设置）
+png2pwg <input.png> <template.pwg> --output <output.pwg>
 ```
 
 生成文件将与输入同名，扩展名改为 `.png` 或 `.pwg`（除非使用 `--output` 指定）。
+
+#### 配置文件支持
+
+png2pwg 支持使用 JSON 配置文件来设置 PWG 元数据字段，包括：
+
+- **dpi**: 分辨率（默认 300），用于X和Y方向相同分辨率
+- **dpi_x**: X方向（水平）分辨率 - 可选，用于非对称DPI，覆盖dpi
+- **dpi_y**: Y方向（垂直）分辨率 - 可选，用于非对称DPI，覆盖dpi
+- **media_type**: 纸张类型（如 `stationery`, `photographic`, `transparency`）
+- **page_size_name**: 纸张规格名称（如 `na_letter_8.5x11in`, `iso_a4_210x297mm`）
+- **media_color**: 纸张颜色（如 `white`, `ivory`）
+- **print_content_optimize**: 打印内容优化（如 `auto`, `photo`, `graphics`, `text`, `text-and-graphics`）
+
+**示例配置文件** (`examples/letter-300dpi.json`):
+
+```json
+{
+  "dpi": 300,
+  "media_type": "stationery",
+  "page_size_name": "na_letter_8.5x11in",
+  "media_color": "white",
+  "print_content_optimize": "auto"
+}
+```
+
+**预定义配置**：
+
+标准对称DPI：
+- `examples/letter-300dpi.json` - Letter纸张，300 DPI
+- `examples/letter-600dpi.json` - Letter纸张，600 DPI
+- `examples/a4-300dpi.json` - A4纸张，300 DPI
+- `examples/a4-600dpi.json` - A4纸张，600 DPI
+- `examples/photo-4x6-300dpi.json` - 4×6英寸相片，300 DPI
+
+非对称DPI（高级）：
+- `examples/asymmetric-4800x1200.json` - Letter纸张，4800×1200 DPI
+- `examples/a4-4800x1200.json` - A4纸张，4800×1200 DPI
+
+详细说明请参阅 [examples/README.md](examples/README.md)。
+
+**PageSize 自动计算**：
+
+PageSize（物理页面尺寸）会根据图像尺寸和 DPI 自动计算：
+
+```
+PageSize.width = (Width像素 × 72) / DPI_X
+PageSize.height = (Height像素 × 72) / DPI_Y
+```
+
+示例：
+- 2550×3300像素 @ 300 DPI → 612×792点（Letter纸张，8.5"×11"）
+- 2480×3508像素 @ 300 DPI → 595×842点（A4纸张，210mm×297mm）
 
 ### Dump 功能说明
 
