@@ -117,7 +117,11 @@ function Main {
     }
     
     # 检查目标目录是否在源目录内（防止递归处理）
-    if ($TargetDirResolved.Path.StartsWith($SourceDirResolved.Path, [StringComparison]::OrdinalIgnoreCase)) {
+    # 注意：需要在路径末尾加分隔符，避免误判同级目录（如 dir 和 dir-new）
+    $sourcePath = $SourceDirResolved.Path.TrimEnd('\') + '\'
+    $targetPath = $TargetDirResolved.Path.TrimEnd('\') + '\'
+    
+    if ($targetPath.StartsWith($sourcePath, [StringComparison]::OrdinalIgnoreCase)) {
         Write-ColorOutput "❌ 错误: 目标目录不能位于源目录内" "Red"
         Write-ColorOutput "   源目录: $SourceDirResolved" "Yellow"
         Write-ColorOutput "   目标目录: $TargetDirResolved" "Yellow"
