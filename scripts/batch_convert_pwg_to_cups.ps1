@@ -160,10 +160,10 @@ function Main {
         exit 1
     }
     
-    # 扫描所有 PWG/PRN 文件（优化性能，避免符号链接）
+    # 扫描所有 PWG/PRN 文件（递归，避免符号链接）
     Write-ColorOutput "🔍 扫描源目录..." "Yellow"
     try {
-        $files = Get-ChildItem -Path (Join-Path $SourceDirResolved '*') -Include *.pwg,*.prn -Recurse -File -ErrorAction Stop |
+        $files = Get-ChildItem -Path $SourceDirResolved -Include *.pwg,*.prn -Recurse -File -ErrorAction Stop |
                  Where-Object { -not $_.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint) }
         $totalFiles = $files.Count
     } catch {
