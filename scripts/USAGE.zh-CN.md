@@ -112,6 +112,13 @@ PWG批量转换工具 (PWG → PNG → CUPS PWG)
 - 自动创建目标子目录
 - 保持原始目录结构
 - 保持原始文件扩展名（`.prn` → `.prn`，`.pwg` → `.pwg`）
+- **保留原始元数据** - 所有 PWG 头部字段完整保留：
+  - MediaColor（纸张颜色）
+  - MediaType（纸张类型）
+  - PrintContentOptimize（打印内容优化）
+  - PageSizeName（纸张规格名称）
+  - HWResolution（硬件分辨率）
+  - 以及其他所有打印属性
 
 ### ✅ 错误处理
 - 单个文件失败不影响整体
@@ -169,8 +176,10 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 ```
 1. 扫描源目录 (*.pwg, *.prn)
 2. 对每个文件：
-   a. pwg2png → 临时PNG
-   b. png2pwg --mode cups → CUPS优化PWG
+   a. pwg2png → 临时PNG（提取像素数据）
+   b. png2pwg --mode cups [template] → CUPS优化PWG
+      - 使用原始文件作为模板，保留所有元数据
+      - 只替换图像数据（应用CUPS压缩优化）
    c. 重命名为原始扩展名
    d. 清理临时PNG
 3. 输出统计结果

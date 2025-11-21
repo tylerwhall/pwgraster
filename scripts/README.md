@@ -80,6 +80,7 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 - ✅ 递归扫描源目录及所有子目录
 - ✅ 自动创建目标子目录（保持结构）
 - ✅ 保持原始文件扩展名（`.prn` → `.prn`，`.pwg` → `.pwg`）
+- ✅ **保留原始元数据**（MediaColor, MediaType, PrintContentOptimize, PageSizeName 等）
 - ✅ 自动清理临时文件
 
 ### 安全保护
