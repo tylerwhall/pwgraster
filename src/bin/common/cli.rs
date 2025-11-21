@@ -63,16 +63,15 @@ pub struct Args {
     )]
     pub quiet: bool,
     
-    /// Dump PWG头部信息到文本文件
+    /// Dump PWG头部与解压逐行信息到文本文件
     /// 
-    /// 输出同步字和PWG Raster页面头部的详细信息到文本文件。
-    /// 如果不指定路径，将使用输出PNG文件同名的.txt文件。
-    /// 注意：当前版本仅支持dump首页头部信息。
+    /// 输出同步字、PWG Raster页面头部以及图像数据解压的逐行过程（含CUPS 0x80优化）。
+    /// 如果不指定路径，将使用输出PNG文件同名的.txt文件（当前仅输出首页）。
     #[arg(
         long = "dump",
         value_name = "PATH",
-        help = "输出PWG头部信息到文本文件",
-        long_help = "输出PWG文件的同步字和页面头部详细信息到文本文件。如果不指定路径，将使用输出PNG文件同名的.txt文件。当前版本仅支持dump首页头部信息。\n\n示例：\n  pwg2png input.pwg --dump              # 输出到input.txt\n  pwg2png input.pwg --dump info.txt     # 输出到info.txt\n  pwg2png input.pwg -o out.png --dump   # 输出到out.txt"
+        help = "输出PWG头部与解压逐行trace到文本文件",
+        long_help = "将PWG文件的同步字、页面头部字段以及图像数据解压的逐行解析过程写入文本文件（含CUPS 0x80行尾标记）。若不指定路径，将使用输出PNG文件同名的.txt文件；当前仅输出首页的trace。\n\n示例：\n  pwg2png input.pwg --dump              # 输出到input.txt\n  pwg2png input.pwg --dump info.txt     # 输出到info.txt\n  pwg2png input.pwg -o out.png --dump   # 输出到out.txt"
     )]
     pub dump: Option<Option<PathBuf>>,
 }

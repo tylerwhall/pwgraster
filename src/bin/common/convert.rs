@@ -3,7 +3,8 @@
 //! 这个模块实现了PWG格式到PNG格式的转换逻辑，包括文件读取、
 //! 格式验证、图像解码和PNG编码等核心功能。
 
-use std::io::{BufReader, Cursor, Read};
+use std::io::{BufReader, Cursor, Read, Write};
+use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 use pwgraster::{PWG_HEADER_SIZE, PWG_SYNC_WORD, PageHeader};
 use super::cli::Args;
@@ -101,6 +102,8 @@ impl ProgressReporter for StandardReporter {
 pub fn pwg_to_png(args: Args) -> CliResult<()> {
     // 确定输出路径
     let output_path = determine_output_path(&args);
+    // 预先确定dump路径（用于头部与解压trace）
+    let dump_path_opt = determine_dump_path(&args);
     
     // 创建进度报告器
     let reporter = StandardReporter::new(args.verbose, args.quiet);
@@ -136,7 +139,7 @@ pub fn pwg_to_png(args: Args) -> CliResult<()> {
     header.validate()?;
     
     // 如果启用dump，输出头部信息
-    if let Some(dump_path) = determine_dump_path(&args) {
+    if let Some(dump_path) = dump_path_opt.clone() {
         dump_header_info(&dump_path, args.input.to_str().unwrap_or(""), &sync, &header, &header_buf)?;
     }
     
@@ -146,7 +149,7 @@ pub fn pwg_to_png(args: Args) -> CliResult<()> {
     
     // 转换图像数据
     reporter.report_step("开始创建PNG编码器...");
-    let png_data = convert_image_data_from_reader(header, &mut reader, &image_info, &reporter)?;
+    let png_data = convert_image_data_from_reader(header, &mut reader, &image_info, &reporter, dump_path_opt.as_ref())?;
     
     // 写入PNG文件
     reporter.report_step("正在写入PNG文件...");
@@ -225,15 +228,38 @@ fn convert_image_data_from_reader<R: Read>(
     reader: &mut R,
     _info: &ImageInfo,
     reporter: &dyn ProgressReporter,
+    dump_trace_path: Option<&PathBuf>,
 ) -> CliResult<Vec<u8>> {
     // 准备输出缓冲区
     let image_size = header.image_size_bytes()?;
     let buffer = Vec::with_capacity(image_size);
     let mut cursor = Cursor::new(buffer);
     
-    // 解包PWG数据
+    // 解包PWG数据（若启用dump，则输出逐行解码trace）
     reporter.report_step("正在解包PWG图像数据...");
-    header.unpack_page(reader, &mut cursor)?;
+    if let Some(path) = dump_trace_path {
+        // 以追加方式写入trace
+        let mut trace = OpenOptions::new().append(true).create(true).open(path)
+            .map_err(CliError::DumpFailed)?;
+
+        // 记录解码上下文信息
+        let chunk_bytes = header.chunk_bytes()?;
+        let bytes_per_line = header.bytes_per_line()?;
+        // 这些字段访问返回 pwgraster::Error，需要映射为 StreamError::HeaderError 以兼容 CliError
+        let height = header.Height().map_err(pwgraster::StreamError::HeaderError)? as usize;
+        let color_space = header.ColorSpace().map_err(pwgraster::StreamError::HeaderError)? as u32;
+        writeln!(trace, "--- Decompression Trace ---").map_err(CliError::DumpFailed)?;
+        writeln!(trace, "chunk_bytes: {}", chunk_bytes).map_err(CliError::DumpFailed)?;
+        writeln!(trace, "bytes_per_line: {}", bytes_per_line).map_err(CliError::DumpFailed)?;
+        writeln!(trace, "height: {}", height).map_err(CliError::DumpFailed)?;
+        writeln!(trace, "color_space: {}", color_space).map_err(CliError::DumpFailed)?;
+
+        // 使用带trace的解码器（支持CUPS 0x80优化）
+        pwgraster::codec::unpack_page_cups_trace(reader, &mut cursor, chunk_bytes, bytes_per_line, height, color_space, &mut trace)?;
+        writeln!(trace).map_err(CliError::DumpFailed)?;
+    } else {
+        header.unpack_page(reader, &mut cursor)?;
+    }
     
     Ok(cursor.into_inner())
 }

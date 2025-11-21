@@ -71,6 +71,10 @@ struct Args {
     /// 打印内容优化（覆盖配置文件）
     #[arg(long, value_name = "OPTIMIZE")]
     print_content_optimize: Option<String>,
+
+    /// 输出模式：standard（仅标准PWG）、cups（仅CUPS优化）、both（两者都输出，默认）
+    #[arg(long, value_name = "MODE", default_value = "both")]
+    mode: String,
 }
 
 #[derive(Debug)]
@@ -199,6 +203,14 @@ fn expand_indices_subbyte_to_u8(src: &[u8], width: usize, height: usize, bits: u
 }
 
 fn process_png_to_pwg(args: &Args) -> Result<()> {
+    // 验证输出模式参数
+    let mode = args.mode.to_lowercase();
+    if mode != "standard" && mode != "cups" && mode != "both" {
+        return Err(Png2PwgError::UnsupportedFormat(
+            format!("无效的输出模式: '{}'. 支持的模式: standard, cups, both", args.mode)
+        ));
+    }
+    
     // Load configuration from file or use defaults
     let config = if let Some(config_path) = &args.config {
         if args.verbose {
@@ -381,6 +393,9 @@ fn process_png_to_pwg(args: &Args) -> Result<()> {
     };
 
     // Generate standard PWG and CUPS optimized version
+    let generate_standard = mode == "standard" || mode == "both";
+    let generate_cups = mode == "cups" || mode == "both";
+    
     if !args.quiet {
         println!("\n📊 PWG压缩对比分析");
         println!("输入文件: {}", args.input);
@@ -403,61 +418,88 @@ fn process_png_to_pwg(args: &Args) -> Result<()> {
         if let Some(ref name) = params.page_size_name {
             println!("纸张规格: {}", name);
         }
-        println!("原始大小: {} 字节\n", pixels.len());
+        println!("原始大小: {} 字节", pixels.len());
+        println!("输出模式: {}\n", match mode.as_str() {
+            "standard" => "仅标准PWG",
+            "cups" => "仅CUPS优化",
+            _ => "标准PWG + CUPS优化"
+        });
     }
+    
+    let mut stats_std = None;
+    let mut stats_cups = None;
     
     // Standard PWG (with line repeat)
-    let outpath_std = if let Some(output) = &args.output {
-        PathBuf::from(output)
-    } else {
-        Path::new(&args.input).with_extension("pwg")
-    };
-    
-    // 检查文件是否存在
-    if !args.force && outpath_std.exists() {
-        return Err(Png2PwgError::OutputExists(outpath_std.display().to_string()));
-    }
-    
-    if !args.quiet {
-        println!("生成标准PWG: {:?}", outpath_std);
-    }
-    let outfile_std = std::fs::File::create(&outpath_std)?;
-    let mut outfile_std = BufWriter::new(outfile_std);
-    let stats_std = write_pwg_page_with_stats(&mut outfile_std, &params, &pixels, true, CompressionMode::StandardPWG)?;
-    
-    if args.verbose {
-        println!("  压缩后大小: {} 字节", stats_std.compressed_size);
-        println!("  压缩率: {:.1}%", stats_std.compression_ratio());
-        println!("  唯一行数: {}/{}", stats_std.unique_lines, stats_std.total_lines);
-        println!("  重复行数: {} ({:.1}%)\n", stats_std.repeated_lines, stats_std.repeat_ratio());
+    if generate_standard {
+        let outpath_std = if let Some(output) = &args.output {
+            PathBuf::from(output)
+        } else {
+            Path::new(&args.input).with_extension("pwg")
+        };
+        
+        // 检查文件是否存在
+        if !args.force && outpath_std.exists() {
+            return Err(Png2PwgError::OutputExists(outpath_std.display().to_string()));
+        }
+        
+        if !args.quiet {
+            println!("生成标准PWG: {:?}", outpath_std);
+        }
+        let outfile_std = std::fs::File::create(&outpath_std)?;
+        let mut outfile_std = BufWriter::new(outfile_std);
+        let stats = write_pwg_page_with_stats(&mut outfile_std, &params, &pixels, true, CompressionMode::StandardPWG)?;
+        
+        if args.verbose {
+            println!("  压缩后大小: {} 字节", stats.compressed_size);
+            println!("  压缩率: {:.1}%", stats.compression_ratio());
+            println!("  唯一行数: {}/{}", stats.unique_lines, stats.total_lines);
+            println!("  重复行数: {} ({:.1}%)\n", stats.repeated_lines, stats.repeat_ratio());
+        }
+        
+        stats_std = Some(stats);
     }
     
     // CUPS optimized PWG (with 0x80 end-of-line)
-    let outpath_cups = Path::new(&args.input).with_extension("cups.pwg");
-    
-    if !args.force && outpath_cups.exists() {
-        return Err(Png2PwgError::OutputExists(outpath_cups.display().to_string()));
+    if generate_cups {
+        let outpath_cups = if let Some(output) = &args.output {
+            // 如果用户指定了 -o，则 CUPS 版本使用相同目录和基础名，扩展名改为 .cups.pwg
+            let output_path = Path::new(output);
+            let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+            let stem = output_path.file_stem().unwrap_or_else(|| std::ffi::OsStr::new("output"));
+            parent.join(format!("{}.cups.pwg", stem.to_string_lossy()))
+        } else {
+            // 否则使用输入文件同目录
+            Path::new(&args.input).with_extension("cups.pwg")
+        };
+        
+        if !args.force && outpath_cups.exists() {
+            return Err(Png2PwgError::OutputExists(outpath_cups.display().to_string()));
+        }
+        
+        if !args.quiet {
+            println!("生成CUPS优化PWG: {:?}", outpath_cups);
+        }
+        let outfile_cups = std::fs::File::create(&outpath_cups)?;
+        let mut outfile_cups = BufWriter::new(outfile_cups);
+        let stats = write_pwg_page_with_stats(&mut outfile_cups, &params, &pixels, true, CompressionMode::CupsOptimized)?;
+        
+        if args.verbose {
+            println!("  压缩后大小: {} 字节", stats.compressed_size);
+            println!("  压缩率: {:.1}%", stats.compression_ratio());
+            println!("  唯一行数: {}/{}", stats.unique_lines, stats.total_lines);
+            println!("  重复行数: {} ({:.1}%)\n", stats.repeated_lines, stats.repeat_ratio());
+        }
+        
+        stats_cups = Some(stats);
     }
     
-    if !args.quiet {
-        println!("生成CUPS优化PWG: {:?}", outpath_cups);
-    }
-    let outfile_cups = std::fs::File::create(&outpath_cups)?;
-    let mut outfile_cups = BufWriter::new(outfile_cups);
-    let stats_cups = write_pwg_page_with_stats(&mut outfile_cups, &params, &pixels, true, CompressionMode::CupsOptimized)?;
-    
-    if args.verbose {
-        println!("  压缩后大小: {} 字节", stats_cups.compressed_size);
-        println!("  压缩率: {:.1}%", stats_cups.compression_ratio());
-        println!("  唯一行数: {}/{}", stats_cups.unique_lines, stats_cups.total_lines);
-        println!("  重复行数: {} ({:.1}%)\n", stats_cups.repeated_lines, stats_cups.repeat_ratio());
-    }
-    
-    // Comparison
-    if !args.quiet {
-        let size_diff = stats_std.compressed_size as i32 - stats_cups.compressed_size as i32;
-        let size_diff_pct = if stats_std.compressed_size > 0 {
-            (size_diff as f32 / stats_std.compressed_size as f32) * 100.0
+    // Comparison (only if both versions were generated)
+    if !args.quiet && stats_std.is_some() && stats_cups.is_some() {
+        let std = stats_std.as_ref().unwrap();
+        let cups = stats_cups.as_ref().unwrap();
+        let size_diff = std.compressed_size as i32 - cups.compressed_size as i32;
+        let size_diff_pct = if std.compressed_size > 0 {
+            (size_diff as f32 / std.compressed_size as f32) * 100.0
         } else {
             0.0
         };

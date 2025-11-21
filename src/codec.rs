@@ -6,6 +6,21 @@ use std::io::{self, Read, Write};
 use byteorder::ReadBytesExt;
 use crate::error::StreamError;
 
+/// 将一段字节写为十六进制字符串（带空格分隔，最多写入max_bytes字节，超出以...结尾）
+fn write_hex_sample<W: Write>(mut w: W, bytes: &[u8], max_bytes: usize) -> io::Result<()> {
+    let show = bytes.len().min(max_bytes);
+    for (i, b) in bytes[..show].iter().enumerate() {
+        if i > 0 {
+            write!(w, " ")?;
+        }
+        write!(w, "{:02X}", b)?;
+    }
+    if bytes.len() > show {
+        write!(w, " ...")?;
+    }
+    Ok(())
+}
+
 /// 获取CUPS扩展的填充字节
 /// 
 /// 根据颜色空间返回合适的填充字节值
@@ -148,6 +163,91 @@ pub fn unpack_page_cups<R: Read, W: Write>(reader: &mut R,
             writer.write_all(&line_buf)?;
         }
         lines_complete += line_repeat_count;
+    }
+    Ok(())
+}
+
+/// Unpack a PWG page with CUPS extensions and write a human-readable trace.
+///
+/// 该函数与 `unpack_page_cups` 解码逻辑一致，但会将解码过程逐行、逐token写入 `trace`。
+/// - 行分组：记录行重复计数（line_repeat_count）以及影响到的行号范围
+/// - token类型：RLE重复、字面量（literal）、以及CUPS 0x80 行尾清空优化
+/// - 为避免输出过大，字面量样本仅展示前若干字节（默认32字节）
+pub fn unpack_page_cups_trace<R: Read, W: Write, T: Write>(reader: &mut R,
+                                                           writer: &mut W,
+                                                           chunk_bytes: usize,
+                                                           bytes_per_line: usize,
+                                                           height: usize,
+                                                           color_space: u32,
+                                                           trace: &mut T)
+                                                           -> Result<(), StreamError> {
+    let mut pixel_buf = vec![0; chunk_bytes];
+    let mut line_buf = vec![0; bytes_per_line];
+
+    let mut lines_complete = 0usize;
+    let mut current_line_index = 0usize;
+
+    while lines_complete < height {
+        let line_repeat_count = reader.read_u8()? as usize + 1;
+        if lines_complete + line_repeat_count > height {
+            return Err(StreamError::HeightOverflow);
+        }
+        let line_start = current_line_index;
+        let line_end = current_line_index + line_repeat_count - 1;
+        writeln!(trace, "line {}..{} (repeat={}):", line_start, line_end, line_repeat_count)?;
+
+        let mut line_bytes = 0usize;
+        while line_bytes < bytes_per_line {
+            let count = reader.read_u8()?;
+            if count == 128 {
+                // CUPS extension: 0x80 means clear to end of line
+                let fill_byte = get_fill_byte(color_space);
+                let remaining = bytes_per_line - line_bytes;
+                writeln!(trace, "  token: EOL 0x80 -> fill {} bytes with 0x{:02X}", remaining, fill_byte)?;
+                for i in 0..remaining {
+                    line_buf[line_bytes + i] = fill_byte;
+                }
+                line_bytes = bytes_per_line;
+            } else if count < 128 {
+                let repeat_count = count + 1;
+                reader.read_exact(&mut pixel_buf)?;
+
+                let repeat_length = pixel_buf.len() * repeat_count as usize;
+                if (bytes_per_line - line_bytes) < repeat_length {
+                    return Err(StreamError::LineOverflow);
+                }
+
+                write!(trace, "  token: RLE x{} value=[", repeat_count)?;
+                write_hex_sample(&mut *trace, &pixel_buf, 32)?;
+                writeln!(trace, "] bytes+={}", repeat_length)?;
+
+                for _ in 0..repeat_count {
+                    line_buf[line_bytes..(pixel_buf.len() + line_bytes)].copy_from_slice(&pixel_buf[..]);
+                    line_bytes += pixel_buf.len();
+                }
+            } else {
+                // 257 - count = number of literal pixels
+                let literal_pixels = (257 - count as u16) as usize;
+                let byte_count = literal_pixels * pixel_buf.len();
+
+                if (bytes_per_line - line_bytes) < byte_count {
+                    return Err(StreamError::LineOverflow);
+                }
+
+                let start = line_bytes;
+                reader.read_exact(&mut line_buf[start..start + byte_count])?;
+                write!(trace, "  token: LIT {} chunks ({} bytes) sample=[", literal_pixels, byte_count)?;
+                write_hex_sample(&mut *trace, &line_buf[start..start + byte_count], 32)?;
+                writeln!(trace, "]")?;
+                line_bytes += byte_count;
+            }
+        }
+
+        for _ in 0..line_repeat_count {
+            writer.write_all(&line_buf)?;
+        }
+        lines_complete += line_repeat_count;
+        current_line_index += line_repeat_count;
     }
     Ok(())
 }
