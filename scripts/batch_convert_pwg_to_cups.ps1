@@ -260,6 +260,7 @@ function Main {
             
             $png2pwgArgs = @(
                 $tempPng,
+                $file.FullName,    # 模板PWG文件（复制原始头部元数据）
                 "-o", $targetFile,
                 "--mode", "cups",  # 仅生成 CUPS 版本
                 "-q",              # 静默模式
